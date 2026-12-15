@@ -13,7 +13,7 @@ export interface DriverOptions {
   tick?: number;
 }
 
-export class BredbordTestDriver implements ICortexTestDriver {
+export class CoreTestDriver implements ICortexTestDriver {
   readonly chip = new Chip();
   constructor(readonly opts: DriverOptions = {}) {
     // rp2040js starts with xPSR = 0x01000000; the architecture leaves the flags UNKNOWN at reset.
@@ -93,5 +93,5 @@ export class BredbordTestDriver implements ICortexTestDriver {
 }
 
 export async function createTestDriver(opts?: DriverOptions): Promise<ICortexTestDriver> {
-  return new BredbordTestDriver(opts);
+  return new CoreTestDriver(opts);
 }

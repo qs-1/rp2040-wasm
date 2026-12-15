@@ -1,4 +1,4 @@
-// Helpers for rp2040js tests rewritten to reach bredbord's core through registers, pins and time only.
+// Helpers for rp2040js tests rewritten to reach this core through registers, pins and time only.
 import { Chip } from '../chip.js';
 
 export const RESETS = 0x4000c000;

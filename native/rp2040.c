@@ -1,4 +1,4 @@
-// RP2040 emulator core for bredbord, compiled to WebAssembly.
+// RP2040 emulator core, compiled to WebAssembly.
 //
 // Both Cortex-M0+ cores run the real boot ROM and then the program in flash. Each
 // instruction takes one cycle; the peripherals (chip/*.c) are timed in clk_sys

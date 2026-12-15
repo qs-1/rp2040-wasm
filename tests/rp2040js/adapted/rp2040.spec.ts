@@ -44,7 +44,7 @@ describe('RP2040', () => {
   });
 
   describe('Memory access bounds', () => {
-    // rp2040js models 16 MB of flash; bredbord's Pico has 2 MB. Flash is written as a loader does, read over the bus.
+    // rp2040js models 16 MB of flash; the Pico has 2 MB. Flash is written as a loader does, read over the bus.
     const regions = [
       { name: 'SRAM', end: 0x20042000 },
       { name: 'flash', end: 0x10200000 },
