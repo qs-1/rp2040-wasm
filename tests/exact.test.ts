@@ -7,8 +7,11 @@ const rom = readFileSync('dist/bootrom-b2.bin');
 const uf2 = readFileSync('tests/fixtures/micropython.uf2');
 const jit = process.env.PICO_JIT !== '0';
 
-/** MicroPython with `pins` watched, after `ms` with `code` pasted at its prompt: what it printed, every pin change, its state. */
-async function run(code: string, { pins = 0, skip = true, ms = 600, speed = 0 } = {}) {
+/**
+ * MicroPython with `pins` watched, after `ms` with `code` pasted at its prompt: what it printed, every pin change (and with
+ * `tap`, every word on SPI0), its state.
+ */
+async function run(code: string, { pins = 0, skip = true, ms = 600, speed = 0, tap = false } = {}) {
   const chip = await RP2040.create({ rom, jit });
   const x = chip.exports as any;
   x.rp_test_idle_skip(skip ? 1 : 0);
@@ -16,11 +19,15 @@ async function run(code: string, { pins = 0, skip = true, ms = 600, speed = 0 } 
   if (speed) chip.cpuSpeed = speed;
   chip.usb(true);
   x.rp_pins_seen(pins, 0);
+  if (tap) x.rp_tap(0, 1, 18, 19, 31);
   const edges: number[] = [];
+  const bytes: number[] = [];
   (chip as any).drain = () => {
     const n = x.rp_rec_n();
     const w = new Uint32Array(x.memory.buffer, x.rp_recs(), n * 8);
-    for (let i = 0; i < n; i++) edges.push(w[i * 8], w[i * 8 + 3] & pins, w[i * 8 + 4] & pins);
+    for (let i = 0; i < n; i++)
+      if (w[i * 8 + 5] === 1) bytes.push(w[i * 8 + 7]);
+      else edges.push(w[i * 8], w[i * 8 + 3] & pins, w[i * 8 + 4] & pins);
     x.rp_rec_clear();
   };
   for (let i = 0; i < 1000; i++) chip.run(1000);
@@ -31,7 +38,8 @@ async function run(code: string, { pins = 0, skip = true, ms = 600, speed = 0 } 
   const regs = [0, 1].flatMap((c) => Array.from({ length: 16 }, (_, r) => x.rp_core_reg(c, r) >>> 0));
   const said = out.filter((l) => l && !l.startsWith('===') && !l.startsWith('paste mode') && !l.startsWith('>>>'));
   expect(said.at(-1)).toBe('-end-');
-  return { said: said.slice(0, -1), edges, regs, cycles: chip.cycles };
+  const words = Array.from({ length: bytes.length >> 1 }, (_, i) => (bytes[2 * i] << 8) | bytes[2 * i + 1]);
+  return { said: said.slice(0, -1), edges, words, regs, cycles: chip.cycles };
 }
 
 it('skipping the rounds of a loop that waits leaves everything as running them does', async () => {
@@ -238,4 +246,37 @@ main()`;
   };
   expect(gaps(half, 2).slice(100, 400)).toEqual(gaps(whole, 2).slice(100, 400));
   expect(gaps(half, 4).slice(-20)).toEqual(gaps(whole, 4).slice(-20));
+}, 60_000);
+
+it('every word of rows DMA gives a busy SPI port gets out, in order', async () => {
+  // Each row is started as soon as the last one's transfers are done, with words of it still in the port's FIFO, by a
+  // loop that takes a little longer each time, while another channel copies at a pace of its own.
+  const code = `
+import array, uctypes
+from machine import Pin, SPI
+spi = SPI(0, baudrate=31_250_000, sck=Pin(18), mosi=Pin(19))
+rows = array.array('H', range(160 * 8 + 4))
+@micropython.viper
+def send(at: int, n: int):
+    cr0 = ptr32(0x4003c000); ch = ptr32(0x50000000 + 0x40 * 5)
+    cr0[0] = (cr0[0] & 0xff00) | 15
+    cr0[9] = 2
+    ch[1] = int(0x4003c008)
+    ch[0xb8] = 1 << 16 | 97 # TIMER0
+    ch[16] = at; ch[17] = at + 2560; ch[18] = 1000000; ch[19] = 1 | 2 << 2 | 6 << 11 | 0x3b << 15
+    for y in range(n):
+        while ch[3] & 0x1000000: pass
+        for k in range(y % 37): pass
+        ch[0] = at + (y & 7) * 320
+        ch[2] = 160
+        ch[3] = 1 | 1 << 2 | 1 << 4 | 5 << 11 | 16 << 15
+    while ch[3] & 0x1000000: pass
+    while cr0[3] & 16: pass
+send(uctypes.addressof(rows), 2000)`;
+  for (const speed of [1, 0.6, 0.35]) {
+    const { words } = await run(code, { speed, tap: true, ms: 800 });
+    const sent = words.slice(-2000 * 160);
+    expect(sent.length).toBe(2000 * 160);
+    expect(sent.findIndex((w, i) => w !== i % (160 * 8))).toBe(-1);
+  }
 }, 60_000);

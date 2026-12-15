@@ -252,6 +252,9 @@ static void dma_catchup(u64 t) {
   dma_idle = 0;
   int any = 0;
   while (dma_t <= t) {
+    // An SPI port goes through its channel's transfers along with its words, so it has to be at this moment before
+    // there's a transfer to pick: a write that brought it here would find its own word in the FIFO already, and no room.
+    spi_upto(dma_t);
     int pick = dma_pick();
     if (pick < 0) {
       dma_idle = 1;

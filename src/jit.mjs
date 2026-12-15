@@ -1985,6 +1985,7 @@ export function createJit(instance, opts = {}) {
   let used = ours,
     fresh = 0;
   const installed = new Map(); // each block's own function, by its pc
+  const spans = new Map(); // and where it ends
   function install(bodies) {
     const inst = new WebAssembly.Instance(new WebAssembly.Module(buildModule(bodies)), imports);
     const base = used;
@@ -2058,9 +2059,10 @@ export function createJit(instance, opts = {}) {
     if (!fresh.size) return;
     const blocks = [],
       traces = [];
-    for (const pc of installed.keys()) {
+    for (const [pc, last] of spans) {
+      if (![...fresh].some((q) => q >= pc && q < last)) continue;
       const { list, end } = scan(pc);
-      if (list.some((d) => fresh.has(d.pc))) blocks.push({ pc, end, body: genBlock(pc, list, end) });
+      blocks.push({ pc, end, body: genBlock(pc, list, end) });
     }
     for (const [pc, t] of traced) if ([...fresh].some((q) => t.has.has(q))) traces.push(pc);
     if (!blocks.length) return;
@@ -2078,7 +2080,7 @@ export function createJit(instance, opts = {}) {
     if (fresh !== x.rp_jit_fresh()) {
       fresh = x.rp_jit_fresh();
       while (used > ours) table.set(--used, null);
-      for (const known of [installed, traced, failed, reaches]) known.clear();
+      for (const known of [installed, spans, traced, failed, reaches]) known.clear();
     }
     // The flash under them changed.
     if (undone !== x.rp_jit_undone()) ((undone = x.rp_jit_undone()), traced.clear());
@@ -2117,6 +2119,7 @@ export function createJit(instance, opts = {}) {
     blocks.forEach((blk, i) => {
       x.rp_jit_install(blk.pc, base + i, blk.end);
       installed.set(blk.pc, base + i);
+      spans.set(blk.pc, blk.end);
     });
     stats.blocks += blocks.length;
     stats.ms += performance.now() - t0;
