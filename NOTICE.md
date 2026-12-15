@@ -4,9 +4,10 @@ The code in this repository is MIT licensed (LICENSE), except as below.
 
 ## The RP2040 boot ROM
 
-The core needs the chip's 16 KB boot ROM to start. It isn't in this repository or in `dist/rp2040.wasm`:
-`scripts/fetch-bootrom.mjs` downloads the official image (raspberrypi/pico-bootrom-rp2040, release b2), and a host
-hands it to the core at start-up. It comes under two licences:
+`dist/bootrom-b2.bin` is the RP2040's boot ROM: the official image from
+[raspberrypi/pico-bootrom-rp2040](https://github.com/raspberrypi/pico-bootrom-rp2040), release b2, whose source is
+there at tag b2 (`scripts/fetch-bootrom.mjs` checks the file against the release). It is kept apart from the core,
+which loads it at start-up, and it comes under two licences:
 
 - Most of it is BSD-3-Clause:
 
@@ -30,9 +31,10 @@ hands it to the core at start-up. It comes under two licences:
   > THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
   > ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-- Its floating-point library (`bootrom/mufplib.S`, `bootrom/mufplib-double.S`, © 2020 Mark Owen) is licensed by
-  Raspberry Pi "solely on a Raspberry Pi RP2040 device", and by its author under GPLv2. Check those terms before you
-  distribute a build with the ROM in it (`scripts/build.mjs --rom`).
+- Its floating-point library (`bootrom/mufplib.S` and `bootrom/mufplib-double.S`, © 2020 Mark Owen) is licensed by
+  Raspberry Pi for use on an RP2040 device, and by its author under the GNU General Public License v2, under which
+  it is distributed here. Its source is at
+  https://github.com/raspberrypi/pico-bootrom-rp2040/tree/b2/bootrom.
 
 ## rp2040js
 

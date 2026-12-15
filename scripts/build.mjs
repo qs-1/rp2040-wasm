@@ -1,7 +1,7 @@
 // Builds native/rp2040.c into dist/rp2040.wasm with Zig's clang, and writes the opcode numbering the JIT
 // (src/jit.mjs) shares with it to src/rp2040-ops.mjs.
-//   node scripts/build.mjs [--debug] [--rom bootrom-b2.bin]
-// --rom builds the boot ROM into the wasm (dist/rp2040-rom.wasm): see NOTICE.md before you hand that file on.
+//   node scripts/build.mjs [--debug] [--rom dist/bootrom-b2.bin]
+// --rom builds the boot ROM into the wasm too, as dist/rp2040-rom.wasm.
 // Zig: set ZIG to a zig executable, or have `python -m ziglang` (pip install ziglang).
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';

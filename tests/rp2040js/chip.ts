@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createJit } from '../../src/jit.mjs';
 
 const ROOT = new URL('../../', import.meta.url);
-export const ROM_FILE = new URL('bootrom-b2.bin', ROOT);
+export const ROM_FILE = new URL('dist/bootrom-b2.bin', ROOT);
 export const USE_JIT = process.env.PICO_JIT === '1';
 
 const wasmModule = new WebAssembly.Module(readFileSync(new URL('dist/rp2040.wasm', ROOT)));

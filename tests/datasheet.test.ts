@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const core = new WebAssembly.Module(readFileSync('dist/rp2040.wasm'));
-const rom = readFileSync('bootrom-b2.bin');
+const rom = readFileSync('dist/bootrom-b2.bin');
 
 interface Chip {
   rd(a: number): number;

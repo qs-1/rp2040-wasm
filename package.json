@@ -17,17 +17,17 @@
       "types": "./src/jit.d.mts",
       "default": "./src/jit.mjs"
     },
-    "./rp2040.wasm": "./dist/rp2040.wasm"
+    "./rp2040.wasm": "./dist/rp2040.wasm",
+    "./bootrom-b2.bin": "./dist/bootrom-b2.bin"
   },
   "files": [
     "src",
     "dist/rp2040.wasm",
+    "dist/bootrom-b2.bin",
     "NOTICE.md"
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
-    "fetch-rom": "node scripts/fetch-bootrom.mjs",
-    "pretest": "node -e \"require('fs').existsSync('bootrom-b2.bin')||process.exit(1)\" || node scripts/fetch-bootrom.mjs",
     "test": "node tests/rp2040js/sync.mjs && vitest run",
     "test:jit": "node tests/rp2040js/sync.mjs && cross-env PICO_JIT=1 vitest run",
     "fuzz": "node scripts/jit-fuzz.mjs dist/rp2040.wasm src/jit.mjs 3000",

@@ -22,7 +22,7 @@ MicroPython and a port of Doom among them.
 import { readFileSync } from 'node:fs';
 import { RP2040 } from 'rp2040-wasm';
 
-const chip = await RP2040.create({ rom: readFileSync('bootrom-b2.bin') });
+const chip = await RP2040.create();
 chip.loadUf2(readFileSync('blink.uf2'));
 chip.usb(true); // plugged into a computer that opens its serial port
 chip.run(1_000_000); // a second of chip time
@@ -56,14 +56,16 @@ PIO programs and bit-banged code alike. A device built on `connect` and `at` doe
 JavaScript, so this suits sensors, flash commands and serial traffic. For a bus that only carries data out at high
 speed, such as a display's SPI, `tap` hands over whole words instead.
 
-The boot ROM isn't included: `npm run fetch-rom` downloads the official image to `bootrom-b2.bin` (see NOTICE.md).
-In a browser, pass `core` (a URL or the bytes of `dist/rp2040.wasm`) as well as `rom`.
+The chip's boot ROM, Raspberry Pi's official B2 image, comes as `dist/bootrom-b2.bin`, apart from the core and under
+its own licence (NOTICE.md). `create()` loads both from beside the package. With a bundler, pass their URLs as
+`core` and `rom`: in Vite, `import coreUrl from 'rp2040-wasm/rp2040.wasm?url'` and
+`import romUrl from 'rp2040-wasm/bootrom-b2.bin?url'`.
 
 ### API (`src/index.d.mts`)
 
 | | |
 | --- | --- |
-| `RP2040.create({ rom, core?, jit? })` | A chip. `jit` defaults to true. |
+| `RP2040.create({ core?, rom?, jit? })` | A chip. `jit` defaults to true. |
 | `loadUf2(bytes)`, `flash`, `flashChanged()` | Writes a .uf2 into the 2 MB flash and resets the chip. `flash` is a live view of the flash. |
 | `reset()` | Power-on reset. |
 | `run(us)`, `runCycles(n)` | Runs the chip on, by its own time or by clk_sys cycles. |
@@ -83,7 +85,9 @@ In a browser, pass `core` (a URL or the bytes of `dist/rp2040.wasm`) as well as 
 
 `npm run build` compiles `native/rp2040.c` (the chip files in `native/chip/` are included into it) to
 `dist/rp2040.wasm`. It needs Zig's clang: set `ZIG` to a zig executable, or install `pip install ziglang`.
-The build is deterministic. `--rom bootrom-b2.bin` builds the ROM into `dist/rp2040-rom.wasm` instead.
+The build is deterministic. `--rom dist/bootrom-b2.bin` also builds a core with the ROM inside,
+`dist/rp2040-rom.wasm`. `node scripts/fetch-bootrom.mjs` downloads the ROM from Raspberry Pi's release and checks
+it matches `dist/bootrom-b2.bin`.
 
 ## Tests
 

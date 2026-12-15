@@ -4,6 +4,8 @@ import { createJit } from './jit.mjs';
 
 /** Where the core is, beside this file. */
 export const wasmUrl = new URL('../dist/rp2040.wasm', import.meta.url);
+/** The RP2040's boot ROM (B2), which the core runs at reset: see NOTICE.md for its licence. */
+export const romUrl = new URL('../dist/bootrom-b2.bin', import.meta.url);
 
 const FLASH = 0x10000000;
 const ROM_SIZE = 16384;
@@ -12,6 +14,10 @@ const TAP_MODES = { off: 0, serial: 1, i2s: 2 };
 /** The core, compiled, from bytes, a URL or a fetch response; by default dist/rp2040.wasm. */
 export async function compileCore(source = wasmUrl) {
   if (source instanceof WebAssembly.Module) return source;
+  return WebAssembly.compile(await bytesOf(source, 'the core'));
+}
+
+async function bytesOf(source, what) {
   if (source instanceof URL || typeof source === 'string') {
     const url = new URL(source, import.meta.url);
     if (url.protocol === 'file:') {
@@ -20,10 +26,10 @@ export async function compileCore(source = wasmUrl) {
     } else source = await fetch(url);
   }
   if (typeof Response !== 'undefined' && source instanceof Response) {
-    if (!source.ok) throw new Error(`couldn't fetch the core: ${source.status}`);
+    if (!source.ok) throw new Error(`couldn't fetch ${what}: ${source.status}`);
     source = await source.arrayBuffer();
   }
-  return WebAssembly.compile(source);
+  return source;
 }
 
 /** The flash a UF2 file writes, as blocks of bytes and where each goes; empty if it isn't one for the RP2040. */
@@ -42,9 +48,12 @@ export function uf2Blocks(bytes) {
 export class RP2040 {
   /** A chip, powered off until reset() (loadUf2 resets it). */
   static async create(options = {}) {
-    const module = await compileCore(options.core);
+    const [module, rom] = await Promise.all([
+      compileCore(options.core),
+      options.rom instanceof Uint8Array ? options.rom : bytesOf(options.rom ?? romUrl, 'the boot ROM'),
+    ]);
     const instance = await WebAssembly.instantiate(module, {});
-    return new RP2040(instance, options);
+    return new RP2040(instance, { ...options, rom: new Uint8Array(rom) });
   }
 
   constructor(instance, { rom, jit = true } = {}) {
@@ -68,7 +77,7 @@ export class RP2040 {
       if (rom.length !== ROM_SIZE) throw new Error(`the boot ROM is ${ROM_SIZE} bytes, not ${rom.length}`);
       romView.set(rom);
     } else if (!romView.some((b) => b)) {
-      throw new Error('this core needs the boot ROM (options.rom): see scripts/fetch-bootrom.mjs');
+      throw new Error('this core needs the boot ROM (options.rom): dist/bootrom-b2.bin');
     }
     this.jit = jit ? createJit(instance) : null;
   }

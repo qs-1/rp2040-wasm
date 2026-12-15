@@ -1,19 +1,16 @@
 // Runs a .uf2 and prints what it sends on its USB serial port and on UART0.
-//   node examples/run-uf2.mjs program.uf2 [seconds] [--rom bootrom-b2.bin]
+//   node examples/run-uf2.mjs program.uf2 [seconds]
 // Typing goes to the USB serial port.
 import { readFileSync } from 'node:fs';
 import { RP2040 } from '../src/index.mjs';
 
-const args = process.argv.slice(2);
-const romAt = args.indexOf('--rom');
-const rom = readFileSync(romAt >= 0 ? args.splice(romAt, 2)[1] : 'bootrom-b2.bin');
-const [file, seconds = 'Infinity'] = args;
+const [file, seconds = 'Infinity'] = process.argv.slice(2);
 if (!file) {
-  console.error('usage: node examples/run-uf2.mjs program.uf2 [seconds] [--rom bootrom-b2.bin]');
+  console.error('usage: node examples/run-uf2.mjs program.uf2 [seconds]');
   process.exit(1);
 }
 
-const chip = await RP2040.create({ rom });
+const chip = await RP2040.create();
 chip.loadUf2(readFileSync(file));
 chip.usb(true);
 

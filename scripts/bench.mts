@@ -9,7 +9,7 @@ const prog = [0x1840, 0x4041, 0x00ca, 0x1889, 0x6020, 0x6823, 0x434b, 0x3d01, 0x
 const PER = 9;
 const N = 5_000_000;
 const DONE = 0x20000012;
-const rom = readFileSync('bootrom-b2.bin');
+const rom = readFileSync('dist/bootrom-b2.bin');
 
 async function ours(jit: boolean) {
   const chip = await RP2040.create({ rom, jit });

@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { i2cDevice, i2cRegisters, spiDevice, uartDevice } from '../src/devices.mjs';
 import { RP2040 } from '../src/index.mjs';
 
-const rom = readFileSync('bootrom-b2.bin');
+const rom = readFileSync('dist/bootrom-b2.bin');
 const uf2 = readFileSync('tests/fixtures/micropython.uf2');
 const jit = process.env.PICO_JIT !== '0';
 

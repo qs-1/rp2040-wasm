@@ -1,5 +1,4 @@
 node_modules/
-bootrom-b2.bin
 dist/rp2040-rom.wasm
 native/chip/bootrom.h
 tests/rp2040js/rp2040js/

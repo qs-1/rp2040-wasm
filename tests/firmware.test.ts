@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { RP2040 } from '../src/index.mjs';
 
-const rom = readFileSync('bootrom-b2.bin');
 const uf2 = readFileSync('tests/fixtures/micropython.uf2');
 
 /** Runs till the serial port has said `text`, or `seconds` of chip time; returns what it said. */
@@ -18,7 +17,8 @@ function until(chip: RP2040, text: string, seconds = 5): string {
 }
 
 async function micropython(jit: boolean): Promise<RP2040> {
-  const chip = await RP2040.create({ rom, jit });
+  // The core and the boot ROM from beside the package, as create() finds them.
+  const chip = await RP2040.create({ jit });
   chip.loadUf2(uf2);
   chip.usb(true);
   expect(until(chip, '>>> ')).toContain('MicroPython v1.29.0');

@@ -1,5 +1,7 @@
 /** Where the core is, beside this package: dist/rp2040.wasm. */
 export const wasmUrl: URL;
+/** The RP2040's boot ROM (B2), dist/bootrom-b2.bin: see NOTICE.md for its licence. */
+export const romUrl: URL;
 
 /** The core, compiled, from bytes, a URL or a fetch response; by default dist/rp2040.wasm. */
 export function compileCore(source?: BufferSource | URL | string | Response | WebAssembly.Module): Promise<WebAssembly.Module>;
@@ -8,8 +10,8 @@ export function compileCore(source?: BufferSource | URL | string | Response | We
 export function uf2Blocks(bytes: Uint8Array): { address: number; data: Uint8Array }[];
 
 export interface Options {
-  /** The 16 KB boot ROM (scripts/fetch-bootrom.mjs). Not needed with a core built with it (build --rom). */
-  rom?: Uint8Array;
+  /** The 16 KB boot ROM: by default dist/bootrom-b2.bin, the official B2 image. */
+  rom?: Uint8Array | URL | string | Response;
   /** The core: by default dist/rp2040.wasm. */
   core?: BufferSource | URL | string | Response | WebAssembly.Module;
   /** Compile hot code to WebAssembly as it runs (default true). Same results, several times faster. */
@@ -36,7 +38,7 @@ export interface Pins {
 export class RP2040 {
   /** A chip, not yet running: loadUf2 (or reset) starts it. */
   static create(options?: Options): Promise<RP2040>;
-  constructor(instance: WebAssembly.Instance, options?: Pick<Options, 'rom' | 'jit'>);
+  constructor(instance: WebAssembly.Instance, options?: { rom?: Uint8Array; jit?: boolean });
 
   /** The core's own exports (native/chip/host.c), for what this class doesn't cover. */
   readonly exports: Record<string, (...args: number[]) => number> & { memory: WebAssembly.Memory };

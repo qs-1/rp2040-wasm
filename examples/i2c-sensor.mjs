@@ -1,12 +1,10 @@
 // A temperature sensor on I2C (a TMP102-like register map at 0x48) for MicroPython to read.
-//   node examples/i2c-sensor.mjs [--rom bootrom-b2.bin]
+//   node examples/i2c-sensor.mjs
 import { readFileSync } from 'node:fs';
 import { i2cRegisters } from '../src/devices.mjs';
 import { RP2040 } from '../src/index.mjs';
 
-const args = process.argv.slice(2);
-const romAt = args.indexOf('--rom');
-const chip = await RP2040.create({ rom: readFileSync(romAt >= 0 ? args[romAt + 1] : 'bootrom-b2.bin') });
+const chip = await RP2040.create();
 chip.loadUf2(readFileSync(new URL('../tests/fixtures/micropython.uf2', import.meta.url)));
 chip.usb(true);
 

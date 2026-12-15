@@ -1,12 +1,12 @@
-// Downloads the RP2040 B2 boot ROM (the official release of raspberrypi/pico-bootrom-rp2040) and writes its
-// 16 KB image to bootrom-b2.bin, the file the core needs at start-up. It isn't part of this repository: see NOTICE.md.
+// How dist/bootrom-b2.bin was made, and a way to check it: downloads the RP2040 B2 boot ROM (the official release
+// of raspberrypi/pico-bootrom-rp2040), takes its 16 KB image out of the ELF, and checks it's the known one.
 //   node scripts/fetch-bootrom.mjs [out]
 import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 
 const URL_ELF = 'https://github.com/raspberrypi/pico-bootrom-rp2040/releases/download/b2/b2.elf';
 const SHA256 = '9c19b46f068c21f90d200c514faad4a0d5cecfc978f155b8c9d25cb6bc2efd81';
-const out = process.argv[2] ?? 'bootrom-b2.bin';
+const out = process.argv[2] ?? 'dist/bootrom-b2.bin';
 
 const res = await fetch(URL_ELF);
 if (!res.ok) throw new Error(`${URL_ELF}: ${res.status}`);
