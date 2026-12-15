@@ -136,6 +136,8 @@ export class RP2040 {
       x.rp_run(Math.max(1, Math.min(0x7fffffff, Math.ceil(((next - now) * hz) / 1e6))));
       this.jit?.pump();
       this.drain();
+      // With clk_sys stopped the chip's time stands still: nothing more happens till the host acts.
+      if (x.rp_now_us() === now && !this.timers.some((t) => t.t <= now)) break;
     }
   }
 
@@ -159,7 +161,7 @@ export class RP2040 {
     }
   }
 
-  /** Calls `fn` when the chip's time reaches `timeUs` (during run). */
+  /** Calls `fn` when the chip's time reaches `timeUs`, during run or runCycles. */
   at(timeUs, fn) {
     const t = this.timers;
     let i = t.length;

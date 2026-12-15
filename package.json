@@ -5,12 +5,25 @@
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": { "types": "./src/index.d.mts", "default": "./src/index.mjs" },
-    "./devices": { "types": "./src/devices.d.mts", "default": "./src/devices.mjs" },
-    "./jit": { "types": "./src/jit.d.mts", "default": "./src/jit.mjs" },
+    ".": {
+      "types": "./src/index.d.mts",
+      "default": "./src/index.mjs"
+    },
+    "./devices": {
+      "types": "./src/devices.d.mts",
+      "default": "./src/devices.mjs"
+    },
+    "./jit": {
+      "types": "./src/jit.d.mts",
+      "default": "./src/jit.mjs"
+    },
     "./rp2040.wasm": "./dist/rp2040.wasm"
   },
-  "files": ["src", "dist/rp2040.wasm", "NOTICE.md"],
+  "files": [
+    "src",
+    "dist/rp2040.wasm",
+    "NOTICE.md"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs",
     "fetch-rom": "node scripts/fetch-bootrom.mjs",
@@ -18,11 +31,13 @@
     "test": "node tests/rp2040js/sync.mjs && vitest run",
     "test:jit": "node tests/rp2040js/sync.mjs && cross-env PICO_JIT=1 vitest run",
     "fuzz": "node scripts/jit-fuzz.mjs dist/rp2040.wasm src/jit.mjs 3000",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "bench": "tsx --tsconfig tests/rp2040js/rp2040js/tsconfig.json scripts/bench.mts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "cross-env": "^10.1.0",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12"
   }

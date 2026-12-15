@@ -1,14 +1,18 @@
 # rp2040-wasm
 
-An RP2040, the Raspberry Pi Pico's chip, emulated in C and built to WebAssembly. Both Cortex-M0+ cores, all the
+An RP2040, the Raspberry Pi Pico's chip, emulated in C and built to WebAssembly. Both Cortex-M0+ cores, the
 peripherals, the flash, and a USB host that opens a CDC device's serial port. It runs unmodified firmware (.uf2),
 MicroPython and a port of Doom among them.
 
-- **Fast.** On one loop in SRAM (Node 24), it ran 121 MIPS interpreted and 831 MIPS with the JIT (`src/jit.mjs`,
-  which compiles hot Thumb blocks to WebAssembly). rp2040js ran the same loop at 20 MIPS. A real RP2040 core runs
-  about 125 MIPS.
+- **Fast.** On one CPU-bound loop in SRAM (`npm run bench`, Node 24) it runs about 125 MIPS interpreted and
+  800 MIPS with the JIT (`src/jit.mjs`, which compiles hot Thumb blocks to WebAssembly). rp2040js runs the same
+  loop at 20 MIPS. A real RP2040 core at 125 MHz runs up to 125 MIPS. Real code gains less from the JIT: MicroPython
+  in a busy Python loop runs at 0.6× real time interpreted and 1.0× with the JIT, counting exactly the same number
+  of loops either way. A program waiting on a timer or an interrupt costs almost nothing: MicroPython idle at
+  its prompt runs thousands of times faster than real time.
 - **Timed.** Peripherals run on a scheduler counted in clk_sys cycles: the clock tree, PLLs and dividers, the timer,
-  UART, SPI, I2C, PWM, ADC, PIO, DMA, the interpolators and the RTC.
+  UART, SPI and I2C (controller and target), PWM, ADC, PIO, DMA, USB and the RTC. The SIO's divider and
+  interpolators are there too.
 - **Checked.** rp2040js's CPU, SIO and PIO tests run unchanged against it, and its other peripheral tests run
   rewritten for it. Where the two disagree the RP2040 datasheet decides (see Tests below).
 
