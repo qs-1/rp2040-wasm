@@ -354,6 +354,15 @@ static u32 spi_watched(int i) {
 // stopped both cores twice a byte: they're gone through, in order and at their own cycles, when a register of the
 // port is used, before a pin or what reads it changes, and when the cores stop.
 static u64 spi_at[2] = {~0ull, ~0ull};
+// The core that last wrote to the port. The cores take turns, so the other can be ahead of it: a word gone through
+// up to there would be over, and its pins free to change, before this core got to it.
+static Core *spi_user[2];
+
+// How far port `i` can be gone through for something happening at `t`: to the core that uses it, if that's behind.
+static u64 spi_reach(int i, u64 t) {
+  Core *c = serving(), *u = spi_user[i];
+  return c && u && c != u && u->cycles < t ? u->cycles : t;
+}
 
 static u32 spi_private(int i) {
   Spi *s = &spi[i];
@@ -374,14 +383,17 @@ static int spi_tap(int i);
 
 static void spi_catchup(u64 t) {
   if (spi_catching) return;
+  u64 reach[2] = {spi_reach(0, t), spi_reach(1, t)};
   spi_catching = 1;
   Core *saved_cur = cur, *saved_ev = ev_core;
   u64 saved_when = when;
   if (cur) ev_core = cur;
   cur = 0;
-  while (spi_due <= t) {
+  for (;;) {
     int i = spi_at[1] < spi_at[0];
+    if (spi_at[i] > reach[i]) i ^= 1;
     u64 at = spi_at[i];
+    if (at == ~0ull || at > reach[i]) break;
     spi_at[i] = ~0ull;
     spi_due = spi_at[i ^ 1];
     when = at;
@@ -604,7 +616,7 @@ static u32 spi_sr_now(u32 a, u32 *v) {
   if (a != 0x4003c00cu && a != 0x4004000cu) return 0;
   int i = a == 0x4004000cu;
   u64 t = access_cycles();
-  if (spi_at[i] == ~0ull || spi_at[i] <= t || ev_first <= t || pio_watched()) return 0;
+  if (spi_user[i] != cur || spi_at[i] == ~0ull || spi_at[i] <= t || ev_first <= t || pio_watched()) return 0;
   *v = spi_sr(&spi[i]);
   return 1;
 }
@@ -644,6 +656,7 @@ static u32 spi_read(int n, u32 r) {
 
 static void spi_write(int n, u32 r, u32 v) {
   Spi *s = &spi[n];
+  if (serving()) spi_user[n] = serving();
   u64 t = access_cycles();
   switch (r) {
     case 0x00:

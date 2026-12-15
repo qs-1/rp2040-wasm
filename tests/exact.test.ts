@@ -145,3 +145,55 @@ time.sleep_ms(5); _ = sm.active(0); sm.exec('mov(isr, x)'); sm.exec('push()'); p
   expect(unseen.said[0]).toMatch(/1.*0.*1/);
   expect(unseen.said.slice(2)).toEqual(['8', '24']);
 });
+
+it('a screen fed by one core while the other works gets every command as a command', async () => {
+  // Core 1 sends a command with DC low and data with it high, over and over; core 0 changes another pin meanwhile.
+  const chip = await RP2040.create({ rom, jit });
+  const x = chip.exports as any;
+  chip.loadUf2(uf2);
+  chip.usb(true);
+  x.rp_tap(0, 1, 18, 19, 17);
+  x.rp_pins_seen((1 << 16) | (1 << 17), 0);
+  let dc = 0;
+  const wrong: string[] = [];
+  let words = 0;
+  (chip as any).drain = () => {
+    const n = x.rp_rec_n();
+    const w = new Uint32Array(x.memory.buffer, x.rp_recs(), n * 8);
+    for (let i = 0; i < n; i++) {
+      if (w[i * 8 + 5] === 1) {
+        words++;
+        const v = w[i * 8 + 7] & 0xff;
+        if ((v === 0x2c) !== !dc) wrong.push(`${v.toString(16)} with DC ${dc}`);
+      } else dc = (w[i * 8 + 3] >> 16) & 1;
+    }
+    x.rp_rec_clear();
+  };
+  for (let i = 0; i < 1000; i++) chip.run(1000);
+  chip.serialWrite(`\x05
+from machine import Pin, SPI
+import _thread
+spi = SPI(0, baudrate=8_000_000, sck=Pin(18), mosi=Pin(19), miso=Pin(4))
+dc = Pin(16, Pin.OUT, value=1); cs = Pin(17, Pin.OUT, value=0); led = Pin(2, Pin.OUT)
+@micropython.viper
+def screen():
+    d = ptr32(0x4003c008); s = ptr32(0x4003c00c); on = ptr32(0xd0000014); off = ptr32(0xd0000018)
+    for i in range(2000):
+        while s[0] & 16: pass
+        off[0] = 0x10000
+        d[0] = 0x2c
+        while s[0] & 16: pass
+        on[0] = 0x10000
+        for k in range(6): d[0] = k + 1
+@micropython.viper
+def blink():
+    flip = ptr32(0xd000001c)
+    for i in range(200000): flip[0] = 4
+_ = _thread.start_new_thread(screen, ())
+blink()
+print('-end-')
+\x04`);
+  for (let i = 0; i < 400; i++) chip.run(1000);
+  expect(words).toBeGreaterThanOrEqual(14000);
+  expect(wrong.slice(0, 5)).toEqual([]);
+});
