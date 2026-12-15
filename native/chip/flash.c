@@ -172,6 +172,7 @@ static u32 ssi_read(u32 off) {
     u32 v = ssi_rx[ssi_rx_h & 15];
     ssi_rx_h++;
     ssi_rx_n--;
+    took();
     return v;
   }
   return off < 0x100 ? SSI_REG(off) : 0;
@@ -200,6 +201,7 @@ static u32 xip_stream_pop(void) {
   u32 v = off + 4 <= FLASH_SIZE ? ld32(flash + off) : 0xffffffffu;
   xip_stream_addr += 4;
   xip_stream_ctr--;
+  took();
   return v;
 }
 

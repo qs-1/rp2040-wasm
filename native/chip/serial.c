@@ -218,6 +218,7 @@ static u32 uart_read(int n, u32 r) {
       if (peeking) return v;
       u->rx_h++;
       u->rx_n--;
+      took();
       u->ris &= ~(1u << 6);
       u->rt_at = access_cycles() + (u64)(u->bit * 32);
       uart_flags(n);
@@ -310,15 +311,18 @@ static u32 spi_bits(Spi *s) { return (s->cr0 & 15) + 1; }
 static u32 spi_spo(Spi *s) { return (s->cr0 >> 6) & 1; }
 static u32 spi_sph(Spi *s) { return (s->cr0 >> 7) & 1; }
 
+static u32 spi_catching;  // going through words on demand, below: nothing waits on those
+
 static void spi_flags(int i) {
   Spi *s = &spi[i];
   u32 was = spi_irq(i);
   s->ris = (s->ris & 3) | (s->rx_n >= 4 ? 4 : 0) | (s->tx_n <= 4 ? 8 : 0);
   if (s->rx_n && !s->busy && !s->tx_n) s->ris |= 2;  // receive timeout, near enough
+  if (spi_catching) return;
   // The rest of the interrupt lines see to themselves.
   if (spi_irq(i) != was) update_irqs();
   // Its DMA requests only reach the DMA when they're on.
-  if (s->dmacr) dma_kick_dreq(16 + 2 * (u32)i, 17 + 2 * (u32)i);
+  if (s->dmacr && dma_on_spi(i)) dma_kick_dreq(16 + 2 * (u32)i, 17 + 2 * (u32)i);
 }
 
 static void spi_rx_push(int i, u32 v) {
@@ -336,10 +340,71 @@ static u32 spi_miso(int i) {
   return role_in(spi_role[i][0], F_SPI, 0);
 }
 
-// Whether any pin of the port is one the circuit sees; if none is, words go whole.
+static u32 pio_reads(void);
+
+// Whether anything follows the port's pins bit by bit: the circuit, a GPIO interrupt or a PIO program that reads
+// them. If nothing does, words go whole.
 static u32 spi_watched(int i) {
   u32 pins = (spi_role[i][1] | spi_role[i][2] | spi_role[i][3]) & sel_mask[F_SPI];
-  return pins & seen_mask;
+  return pins & (seen_mask | io_irq_pins | pio_reads());
+}
+
+// Words on demand. While a port's words go whole, and neither an interrupt nor DMA waits on it, nothing happens at
+// its moments that anything else could see, and each is known beforehand. So they aren't scheduler events, which
+// stopped both cores twice a byte: they're gone through, in order and at their own cycles, when a register of the
+// port is used, before a pin or what reads it changes, and when the cores stop.
+static u64 spi_at[2] = {~0ull, ~0ull};
+
+static u32 spi_private(int i) {
+  Spi *s = &spi[i];
+  if (spi_catching) return 1;
+  // (The SDK leaves the DMA requests on; they matter only to a channel paced by them.)
+  return s->whole && !s->imsc && !(s->dmacr && dma_on_spi(i)) && spi_master(s) && !spi_watched(i);
+}
+
+// The port's next moment: on demand if it can be, or an event.
+static void spi_next(int i, u64 t) {
+  u32 priv = t != ~0ull && spi_private(i);
+  spi_at[i] = priv ? t : ~0ull;
+  spi_due = spi_at[0] < spi_at[1] ? spi_at[0] : spi_at[1];
+  if (!priv || ev_at[EV_SPI0 + i] != ~0ull) ev_set(EV_SPI0 + i, priv ? ~0ull : t);
+}
+
+static int spi_tap(int i);
+
+static void spi_catchup(u64 t) {
+  if (spi_catching) return;
+  spi_catching = 1;
+  Core *saved_cur = cur, *saved_ev = ev_core;
+  u64 saved_when = when;
+  if (cur) ev_core = cur;
+  cur = 0;
+  while (spi_due <= t) {
+    int i = spi_at[1] < spi_at[0];
+    u64 at = spi_at[i];
+    spi_at[i] = ~0ull;
+    spi_due = spi_at[i ^ 1];
+    when = at;
+    // A select PIO drives has to be where it is by then.
+    if (tap_sels & (sel_mask[F_PIO0] | sel_mask[F_PIO1])) pio_sync(at);
+    spi_event(i, at);
+  }
+  when = saved_when;
+  cur = saved_cur;
+  ev_core = saved_ev;
+  spi_catching = 0;
+}
+
+// Once what watches the pins may have changed: a port something now waits on goes by events from here.
+static void spi_settle(void) {
+  for (int i = 0; i < 2; i++)
+    if (spi_at[i] != ~0ull && !spi_private(i)) spi_next(i, spi_at[i]);
+}
+
+// The port drives its pins differently now. On demand, that waits till something looks at them.
+static void spi_pins(int i) {
+  if (spi_private(i)) spi_stale = 1;
+  else pins_refresh();
 }
 
 // The tap on the port's clock and data out, if a part reads the bus whole, or -1.
@@ -364,20 +429,22 @@ static void spi_start(int i, u64 t) {
   if (!cpsr) cpsr = 2;
   double peri_per_bit = (double)cpsr * (((s->cr0 >> 8) & 0xff) + 1);
   s->half = peri_per_bit * hz_eff() / (clk_hz[CK_PERI] ? clk_hz[CK_PERI] : hz_eff()) / 2;
-  s->whole = !spi_watched(i);
+  s->whole = spi_private(i) || !spi_watched(i);
   s->cs = 0;
-  if (s->whole) ev_set(EV_SPI0 + i, at_frac(t, s->half, 2 * s->n));
+  if (s->whole) spi_next(i, at_frac(t, s->half, 2 * s->n));
   else {
     if (!spi_sph(s)) s->tx = (s->word >> (s->n - 1)) & 1;
     s->sck = spi_spo(s);
-    ev_set(EV_SPI0 + i, at_frac(t, s->half, 1));
+    spi_next(i, at_frac(t, s->half, 1));
   }
-  pins_refresh();
+  spi_pins(i);
   if (s->whole) {
     // Mode 0 or 3 shifts on the rising edge, as the tap reads it; a word goes to the
-    // part only while its select is low.
+    // part only while its select is low (the port's own select is, while a word goes).
     int k = spi_tap(i);
-    if (k >= 0 && spi_spo(s) == spi_sph(s) && !(taps[k].sel < NPINS && pin_level(taps[k].sel))) {
+    u32 sel = k >= 0 ? taps[k].sel : 31;
+    u32 own = sel < NPINS && (spi_role[i][1] & sel_mask[F_SPI] & (1u << sel));
+    if (k >= 0 && spi_spo(s) == spi_sph(s) && !(sel < NPINS && !own && pin_level(sel))) {
       u32 n = s->n;
       for (u32 b = n; b >= 8; b -= 8) rec_push(t, 0, pin_out, pin_oe, 1, (u32)k | 8u << 8, (s->word >> (b - 8)) & 0xff);
     }
@@ -392,11 +459,11 @@ static void spi_done(int i, u64 t) {
   s->sck = spi_spo(s);
   // With SPH 0 the select goes high between words; with SPH 1 it stays low while words follow.
   if (!s->tx_n || !spi_sph(s)) s->cs = 1;
-  pins_refresh();
-  ev_set(EV_SPI0 + i, ~0ull);
+  spi_pins(i);
+  spi_next(i, ~0ull);
   if (s->tx_n) {
     if (spi_sph(s)) spi_start(i, t);
-    else ev_set(EV_SPI0 + i, at_frac(t, s->half, 2));  // a clock's gap with the select high
+    else spi_next(i, at_frac(t, s->half, 2));  // a clock's gap with the select high
   }
   spi_flags(i);
 }
@@ -428,7 +495,7 @@ static void spi_event(int i, u64 t) {
   }
   pins_refresh();
   if (j >= 2 * n) spi_done(i, t);
-  else ev_set(EV_SPI0 + i, at_frac(s->t0, s->half, j + 1));
+  else spi_next(i, at_frac(s->t0, s->half, j + 1));
 }
 
 // As a slave, the clock and select come from outside.
@@ -479,13 +546,35 @@ static void spi_input(int i, u64 t) {
 
 static u32 spi_irq(int n) { return spi[n].ris & spi[n].imsc & 15; }
 
+// Whether a word going whole is under way: its clock and data move with no event to say so, so whoever looks at
+// the pins works them out for that moment.
+static u32 spi_moving(void) { return (spi[0].busy && spi[0].whole) || (spi[1].busy && spi[1].whole); }
+
+// Ports whose words go whole drive these clocks: their taps are handed the words (spi_start).
+static u32 spi_whole_clocks(void) {
+  return ((spi[0].whole ? spi_role[0][2] : 0) | (spi[1].whole ? spi_role[1][2] : 0)) & sel_mask[F_SPI];
+}
+
+// Where a word going whole is at cycle `t`: its clock and data, as going edge by edge would have them.
+static void spi_level(const Spi *s, u64 t, u32 *sck, u32 *tx) {
+  u32 j = t > s->t0 ? (u32)((double)(t - s->t0) / s->half) : 0;
+  while (j && at_frac(s->t0, s->half, j) > t) j--;
+  while (j < 2 * s->n && at_frac(s->t0, s->half, j + 1) <= t) j++;
+  u32 spo = (s->cr0 >> 6) & 1, sph = (s->cr0 >> 7) & 1;
+  *sck = spo ^ (j & 1);
+  if (sph && !j) return;  // the last word's last bit, till the first edge
+  u32 bit = (sph ? j - 1 : j) / 2;
+  *tx = (s->word >> (bit < s->n ? s->n - 1 - bit : 0)) & 1;
+}
+
 static void spi_drive(u32 *out, u32 *oe) {
   for (int i = 0; i < 2; i++) {
     Spi *s = &spi[i];
     if (spi_master(s)) {
-      u32 sck = s->busy ? s->sck : spi_spo(s);
+      u32 sck = s->busy ? s->sck : spi_spo(s), tx = s->tx;
+      if (s->busy && s->whole) spi_level(s, access_cycles(), &sck, &tx);
       if (sck) *out |= spi_role[i][2];
-      if (s->tx) *out |= spi_role[i][3];
+      if (tx) *out |= spi_role[i][3];
       if (s->cs) *out |= spi_role[i][1];
       *oe |= spi_role[i][1] | spi_role[i][2] | spi_role[i][3];
     } else {
@@ -501,8 +590,23 @@ static void spi_reset(int i) {
   memset(s, 0, sizeof *s);
   s->cs = 1;
   s->s_cs = 1;
-  ev_set(EV_SPI0 + i, ~0ull);
+  spi_next(i, ~0ull);
   pins_refresh();
+}
+
+static u32 spi_sr(const Spi *s) {
+  return (s->tx_n ? 0 : 1) | (s->tx_n < 8 ? 2 : 0) | (s->rx_n ? 4 : 0) | (s->rx_n >= 8 ? 8 : 0) | (s->busy || s->tx_n ? 16 : 0);
+}
+
+// The status register is most of what a program sending to a screen reads. Between the moments of words on demand
+// nothing needs bringing up to date for it: true, with its value, if that's where `a` is being read.
+static u32 spi_sr_now(u32 a, u32 *v) {
+  if (a != 0x4003c00cu && a != 0x4004000cu) return 0;
+  int i = a == 0x4004000cu;
+  u64 t = access_cycles();
+  if (spi_at[i] == ~0ull || spi_at[i] <= t || ev_first <= t || pio_watched()) return 0;
+  *v = spi_sr(&spi[i]);
+  return 1;
 }
 
 static u32 spi_read(int n, u32 r) {
@@ -516,12 +620,11 @@ static u32 spi_read(int n, u32 r) {
       if (peeking) return v;
       s->rx_h++;
       s->rx_n--;
+      took();
       spi_flags(n);
       return v;
     }
-    case 0x0c:
-      return (s->tx_n ? 0 : 1) | (s->tx_n < 8 ? 2 : 0) | (s->rx_n ? 4 : 0) | (s->rx_n >= 8 ? 8 : 0) |
-             (s->busy || s->tx_n ? 16 : 0);
+    case 0x0c: return spi_sr(s);
     case 0x10: return s->cpsr;
     case 0x14: return s->imsc;
     case 0x18: return s->ris;
@@ -563,6 +666,7 @@ static void spi_write(int n, u32 r, u32 v) {
     case 0x20: s->ris &= ~(wr_v & 3); update_irqs(); break;
     case 0x24: s->dmacr = v & 3; dma_kick(); break;
   }
+  spi_settle();
 }
 
 // ---------------------------------------------------------------- I2C
@@ -970,6 +1074,7 @@ static u32 i2c_clear(I2c *c, u32 bits) {
   if (peeking) return (c->raw & bits) ? 1 : 0;
   u32 was = c->raw & bits;
   c->raw &= ~bits;
+  if (was) took();
   return was ? 1 : 0;
 }
 
@@ -989,6 +1094,7 @@ static u32 i2c_read(int n, u32 r) {
       if (!peeking) {
         c->rx_h++;
         c->rx_n--;
+        took();
         i2c_flags(n);
       }
       return v;

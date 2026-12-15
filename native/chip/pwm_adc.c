@@ -376,6 +376,7 @@ static u32 adc_read(u32 r) {
       if (!peeking) {
         adc_fh++;
         adc_fn--;
+        took();
         update_irqs();
       }
       return v;

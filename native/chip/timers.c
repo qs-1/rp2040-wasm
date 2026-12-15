@@ -4,8 +4,17 @@
 
 static u32 timer_alarm[4], timer_armed, timer_intr, timer_inte, timer_intf;
 static u32 timer_latched_hi, timer_pending_hi;
+// What the count is ahead of the chip's own time, in microseconds: writing the count (TIMELW) sets it, so the
+// chip's time, which the host reads, goes on as it was.
+static u64 timer_skew;
 
-static u64 timer_now_us(void) { return cycles_to_us(access_cycles()); }
+static u64 timer_now_us(void) { return cycles_to_us(access_cycles()) + timer_skew; }
+// The cycle at which the count reaches `tus` (or the time base's, if it has by then). The skew may be "negative",
+// so the difference is taken round 2^64.
+static u64 timer_at(u64 tus) {
+  long long h = (long long)(tus - timer_skew);
+  return h <= (long long)time_base_us ? time_base_cycles : us_to_cycles((u64)h);
+}
 
 static void timer_reset(void) {
   memset(timer_alarm, 0, sizeof timer_alarm);
@@ -25,7 +34,7 @@ static void timer_schedule(void) {
     for (int i = 0; i < 4; i++) {
       if (!((timer_armed >> i) & 1)) continue;
       u32 d = timer_alarm[i] - lo;
-      u64 at = us_to_cycles(us + (d ? d : 0x100000000ull));
+      u64 at = timer_at(us + (d ? d : 0x100000000ull));
       if (at < best) best = at;
     }
   }
@@ -72,8 +81,7 @@ static void timer_write(u32 r, u32 v) {
     case 0x00: timer_pending_hi = v; break;
     case 0x04:
       // TIMELW after TIMEHW: the count takes the new value.
-      time_base_cycles = access_cycles();
-      time_base_us = ((u64)timer_pending_hi << 32) | v;
+      timer_skew = (((u64)timer_pending_hi << 32) | v) - cycles_to_us(access_cycles());
       break;
     case 0x10: case 0x14: case 0x18: case 0x1c: {
       int i = (int)(r - 0x10) >> 2;
@@ -96,7 +104,7 @@ static u32 wd_ctrl, wd_load, wd_reason, wd_scratch[8], wd_tick = 0x200;
 static u64 wd_due_us;  // when it bites, in timer microseconds
 
 static void wdog_schedule(void) {
-  ev_set(EV_WDOG, (wd_ctrl & (1u << 30)) ? us_to_cycles(wd_due_us) : ~0ull);
+  ev_set(EV_WDOG, (wd_ctrl & (1u << 30)) ? us_to_cycles(wd_due_us) : ~0ull);  // chip microseconds, not the count's
 }
 
 static void wdog_event(u64 t) {
@@ -110,7 +118,7 @@ static u32 wdog_read(u32 r) {
     case 0x00: {
       u32 left = 0;
       if (wd_ctrl & (1u << 30)) {
-        u64 us = timer_now_us();
+        u64 us = cycles_to_us(access_cycles());
         // RP2040-E1: it counts down twice a microsecond.
         left = us < wd_due_us ? (u32)((wd_due_us - us) * 2) : 0;
       }
@@ -125,7 +133,7 @@ static u32 wdog_read(u32 r) {
 }
 
 static void wdog_write(u32 r, u32 v) {
-  u64 us = timer_now_us();
+  u64 us = cycles_to_us(access_cycles());
   switch (r) {
     case 0x00: {
       u32 was = wd_ctrl;

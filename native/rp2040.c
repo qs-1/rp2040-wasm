@@ -223,6 +223,8 @@ static void bad(u32 a) {
 }
 
 static void idle_seen(Core *c, u32 a, u32 v);
+// (Nothing waits on the interpolators: what they give is the core's own doing.)
+INLINE void idle_look(Core *c, u32 a, u32 v) { if ((a ^ 0xd0000080u) >= 0x80u) idle_seen(c, a, v); }
 
 static NOINLINE u32 slow_read32(u32 a) {
   switch (a >> 28) {
@@ -509,6 +511,7 @@ static u32 interp_read(Interp *ip, int is1, u32 off) {
       u32 a1 = ((ip->ctrl[1] >> 17) & 1) ? res[0] : res[1];
       ip->accum[0] = a0;
       ip->accum[1] = a1;
+      took();
       return res[(off - 0x14) >> 2];
     }
     case 0x20: case 0x24: case 0x28:
@@ -579,12 +582,13 @@ static u32 sio_read(Core *c, u32 a) {
     u32 bit = 1u << ((off - 0x100) >> 2);
     if (spinlocks & bit) return 0;
     spinlocks |= bit;
+    took();
     return bit;
   }
   if (off >= 0x80 && off < 0x100) return interp_read(&c->interp[(off - 0x80) >> 6], (off - 0x80) >> 6, (off - 0x80) & 0x3f);
   switch (off) {
     case 0x000: return (u32)id;
-    case 0x004: return pin_in;
+    case 0x004: return gpio_in();
     case 0x008: return qspi_in();
     case 0x010: return gpio_out;
     case 0x020: return gpio_oe;
@@ -605,6 +609,7 @@ static u32 sio_read(Core *c, u32 a) {
       u32 v = fifo[other][fifo_head[other]];
       fifo_head[other] = (fifo_head[other] + 1) & 7;
       fifo_count[other]--;
+      took();
       update_irqs();
       return v;
     }
@@ -630,6 +635,8 @@ static void sio_write(Core *c, u32 a, u32 v) {
     interp_write(&c->interp[(off - 0x80) >> 6], (off - 0x80) & 0x3f, v);
     return;
   }
+  // A word an SPI port sent before this still saw the pins as they were.
+  if (off < 0x030) spi_upto(access_cycles());
   u32 was_out = gpio_out, was_oe = gpio_oe;
   switch (off) {
     case 0x010: gpio_out = v & 0x3fffffff; break;
@@ -1075,12 +1082,14 @@ static NOINLINE void wake_check(Core *c) {
   }
 }
 
-// block entry counting: a pc entered often enough is queued for the JIT
+// block entry counting: a pc entered often enough is queued for the JIT. It is queued once, at its 64th entry,
+// and again only after the count has gone round (65536 entries on), so pcs the JIT turns down, or that are
+// waiting for the host to compile them, don't fill the queue and keep others out of it.
 #define JIT_HOT 64
 #define JIT_REQ_MAX 4096
 static u16 heat[65536];
 static u32 jit_req[JIT_REQ_MAX], jit_req_n, jit_enabled;
-#define HEAT(t) do { if (jit_enabled) { u32 h_ = ((t) >> 1) & 0xffff; if (++heat[h_] >= JIT_HOT) { heat[h_] = 0; Dec *dd_ = dec_ptr(t); if (dd_ && dd_->op != OP_JIT && jit_req_n < JIT_REQ_MAX) jit_req[jit_req_n++] = (t); } } } while (0)
+#define HEAT(t) do { if (jit_enabled) { u32 h_ = ((t) >> 1) & 0xffff; if (++heat[h_] == JIT_HOT) { Dec *dd_ = dec_ptr(t); if (dd_ && dd_->op != OP_JIT && jit_req_n < JIT_REQ_MAX) jit_req[jit_req_n++] = (t); } } } while (0)
 typedef void (*jitfn)(Core *);
 
 #define SYNC_OUT (c->nz = NZ, c->cf = CF, c->vf = VF, c->pc = PC, c->cycles = CYC)
@@ -1090,7 +1099,7 @@ typedef void (*jitfn)(Core *);
 // cycle count and pc for the peripheral models and re-read the slice limit
 #define SLOWCALL(e) (c->cycles = CYC, c->pc = PC, e)
 // A read from the peripherals also says how the core stands, for idle_seen, which may move it on: see there.
-#define SLOWREAD(e) ({ c->cycles = CYC, c->pc = PC, c->nz = NZ, c->cf = CF, c->vf = VF; u32 w_ = e; idle_seen(c, a_, w_); LIM = c->limit; CYC += c->skip; c->skip = 0; w_; })
+#define SLOWREAD(e) ({ c->cycles = CYC, c->pc = PC, c->nz = NZ, c->cf = CF, c->vf = VF; u32 w_ = e; idle_look(c, a_, w_); LIM = c->limit; CYC += c->skip; c->skip = 0; w_; })
 #define RD32(x) ({ u32 a_ = (x), v_; if (a_ - 0x20000000u < SRAM_SIZE) v_ = ld32(sram + (a_ - 0x20000000u)); else if (a_ - 0x10000000u < FLASH_SIZE) v_ = ld32(flash + (a_ - 0x10000000u)); else v_ = SLOWREAD(slow_read32(a_)); v_; })
 #define RD16(x) ({ u32 a_ = (x), v_; if (a_ - 0x20000000u < SRAM_SIZE) v_ = ld16(sram + (a_ - 0x20000000u)); else if (a_ - 0x10000000u < FLASH_SIZE) v_ = ld16(flash + (a_ - 0x10000000u)); else v_ = SLOWREAD(slow_read16(a_)); v_; })
 #define RD8(x) ({ u32 a_ = (x), v_; if (a_ - 0x20000000u < SRAM_SIZE) v_ = sram[a_ - 0x20000000u]; else if (a_ - 0x10000000u < FLASH_SIZE) v_ = flash[a_ - 0x10000000u]; else v_ = SLOWREAD(slow_read8(a_)); v_; })
@@ -1334,9 +1343,11 @@ static void run_core(Core *c, u64 limit) {
         PC = pc;
         goto out;
       case OP_NOP: break;
-      case OP_SEV: cores[0].event = 1; cores[1].event = 1; SYNC_OUT; cross_wake(); SYNC_IN; break;
+      // (These change the event each core waits for, so they count as stores: see idle_seen.)
+      case OP_SEV: c->stores++; cores[0].event = 1; cores[1].event = 1; SYNC_OUT; cross_wake(); SYNC_IN; break;
       case OP_WFE:
         PC = npc;
+        c->stores++;
         if (c->event) { c->event = 0; continue; }
         c->state = SLEEP_WFE;
         SYNC_OUT; wake_check(c); SYNC_IN;
@@ -1344,6 +1355,7 @@ static void run_core(Core *c, u64 limit) {
         continue;
       case OP_WFI:
         PC = npc;
+        c->stores++;
         c->state = SLEEP_WFI;
         SYNC_OUT; wake_check(c); SYNC_IN;
         if (c->state != RUN) goto out;
@@ -1418,7 +1430,13 @@ static void run_core(Core *c, u64 limit) {
         if ((pc >> 24) != a) { decode(pc, d); CYC--; continue; }
         CYC--;
         SYNC_OUT;
-        ((jitfn)(uintptr_t)d->imm)(c);
+        // From one compiled block straight into the next, while nothing needs looking at between them.
+        for (;;) {
+          ((jitfn)(uintptr_t)d->imm)(c);
+          if (c->state != RUN || c->check || c->cycles >= c->limit) break;
+          d = dec_ptr(c->pc);
+          if (!d || d->op != OP_JIT || d->a != c->pc >> 24) break;
+        }
         SYNC_IN;
         HEAT(PC);
         if (c->state != RUN) goto out;
@@ -1547,18 +1565,19 @@ EXPORT(rp_jit_install) void rp_jit_install(u32 pc, u32 fn, u32 end) {
 // Reads from compiled code: it has published the core's pc, cycles, registers and flags, and adds `skip` to its
 // cycles after (idle_seen).
 EXPORT(rp_jit_rd32) u32 rp_jit_rd32(u32 a) {
-  u32 v = slow_read32(a);
-  if (cur) idle_seen(cur, a, v);
+  u32 v;
+  if (!spi_sr_now(a, &v)) v = slow_read32(a);
+  if (cur) idle_look(cur, a, v);
   return v;
 }
 EXPORT(rp_jit_rd16) u32 rp_jit_rd16(u32 a) {
   u32 v = slow_read16(a);
-  if (cur) idle_seen(cur, a, v);
+  if (cur) idle_look(cur, a, v);
   return v;
 }
 EXPORT(rp_jit_rd8) u32 rp_jit_rd8(u32 a) {
   u32 v = slow_read8(a);
-  if (cur) idle_seen(cur, a, v);
+  if (cur) idle_look(cur, a, v);
   return v;
 }
 EXPORT(rp_jit_wr32) void rp_jit_wr32(u32 a, u32 v) { wr32(a, v); }
@@ -1566,7 +1585,7 @@ EXPORT(rp_jit_wr16) void rp_jit_wr16(u32 a, u32 v) { wr16(a, v); }
 EXPORT(rp_jit_wr8) void rp_jit_wr8(u32 a, u32 v) { wr8(a, v); }
 EXPORT(rp_jit_inval) void rp_jit_inval(u32 off) { inval_code_page(off); }
 EXPORT(rp_jit_bx) void rp_jit_bx(Core *c, u32 t) { branch_interwork(c, t); }
-EXPORT(rp_jit_sev) void rp_jit_sev(void) { cores[0].event = 1; cores[1].event = 1; cross_wake(); }
+EXPORT(rp_jit_sev) void rp_jit_sev(void) { took(); cores[0].event = 1; cores[1].event = 1; cross_wake(); }
 EXPORT(rp_code_inval_count) u32 rp_code_inval_count(void) { return code_inval_count; }
 EXPORT(rp_core_ptr) Core *rp_core_ptr(int i) { return &cores[i & 1]; }
 EXPORT(rp_layout) u32 rp_layout(int k) {

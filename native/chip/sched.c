@@ -94,12 +94,16 @@ static void periph_sync(u32 a) {
   u64 t = access_cycles();
   if (ev_first > t) {
     u32 blk = a & ~0x3fffu;
-    if ((blk == 0x40054000u || (blk >= 0x40034000u && blk <= 0x40048000u)) && !pio_watched()) return;
+    if ((blk == 0x40054000u || (blk >= 0x40034000u && blk <= 0x40048000u)) && !pio_watched()) {
+      if (blk == 0x4003c000u || blk == 0x40040000u) spi_upto(t);
+      return;
+    }
   }
   u64 saved = when;
   when = t;
   events_run(t);
   when = saved;
+  spi_upto(t);
 }
 
 // ---------------------------------------------------------------- what the pins drive, as the host sees it
@@ -154,6 +158,7 @@ static u32 pads[NPINS];
 static u32 pads_volt, pads_swclk, pads_swd;
 static u32 io_edge[4];  // latched edge bits, 4 per pin
 static u32 io_inte[3][4], io_intf[3][4];  // proc 0, proc 1, dormant wake
+static u32 io_irq_pins;                   // the pins any of those follow
 static u32 io_irq_line[2];
 
 // Pins switched to each function (FUNCSEL), and the overrides, as masks.
@@ -196,6 +201,7 @@ static void io_reset(void) {
   memset(io_edge, 0, sizeof io_edge);
   memset(io_inte, 0, sizeof io_inte);
   memset(io_intf, 0, sizeof io_intf);
+  io_irq_pins = 0;
   io_masks();
 }
 static void pads_reset(void) {
@@ -219,7 +225,12 @@ static u32 io_irq_of(int proc);
 
 // What the pins read: the circuit's levels where the host gives them; elsewhere what
 // the chip drives, or its pulls (both on keep the last level); then the pads and overrides.
+static u32 spi_moving(void);
+static u32 spi_whole_clocks(void);
+static u32 spi_stale;  // a word on demand moved on and the pins aren't worked out since (serial.c)
+
 static void inputs_refresh(void) {
+  spi_upto(access_cycles());
   u32 own = ~ext_mask & PIN_MASK, flo = own & ~pin_oe;
   u32 lv_own = (pin_out & pin_oe & own) | (flo & pad_pu & ~pad_pd) | (flo & pad_pu & pad_pd & pin_in);
   u32 lv = ((in_ext & ext_mask) | lv_own) & pad_ie;
@@ -240,6 +251,19 @@ static void inputs_refresh(void) {
   if (io_irq_of(0) != io_irq_line[0] || io_irq_of(1) != io_irq_line[1]) update_irqs();
 }
 
+// Before the pins are looked at: where SPI words have them now.
+static void pins_look(void) {
+  if (spi_stale || spi_moving()) pins_refresh();
+}
+
+static u32 gpio_in(void) {
+  u64 t = access_cycles();
+  if (ev_first <= t) events_run(t);
+  spi_upto(t);
+  pins_look();
+  return pin_in;
+}
+
 // ---------------------------------------------------------------- taps
 
 // A tap reads a bus off the pins the chip drives, the way the part on the other end
@@ -255,10 +279,12 @@ typedef struct {
 } Tap;
 static Tap taps[NTAPS];
 static u32 tap_pins;
+static u32 tap_sels;  // the serial ones' selects
 
 static u32 pin_level(u32 p) { return (((pin_out & pin_oe) | (pin_in & ~pin_oe)) >> p) & 1; }
 
 static void taps_edge(u32 diff) {
+  u32 whole = spi_whole_clocks();
   for (int i = 0; i < NTAPS; i++) {
     Tap *k = &taps[i];
     if (!k->mode) continue;
@@ -269,7 +295,7 @@ static void taps_edge(u32 diff) {
     if (!((diff >> k->clk) & 1)) continue;
     u32 c = pin_level(k->clk), was = k->last_clk;
     k->last_clk = c;
-    if (!c || was) continue;
+    if (!c || was || (k->mode == TAP_SERIAL && (whole >> k->clk) & 1)) continue;
     u32 d = pin_level(k->dat);
     if (k->mode == TAP_SERIAL) {
       if (k->sel < NPINS && pin_level(k->sel)) continue;
@@ -298,7 +324,9 @@ static void taps_set(int i, u32 mode, u32 clk, u32 dat, u32 sel) {
   Tap *k = &taps[i];
   *k = (Tap){mode, clk, dat, sel, 0, 0, 0, 0, 0};
   k->last_clk = pin_level(clk);
-  tap_pins = 0;
+  tap_pins = tap_sels = 0;
+  for (int j = 0; j < NTAPS; j++)
+    if (taps[j].mode == TAP_SERIAL && taps[j].sel < NPINS) tap_sels |= 1u << taps[j].sel;
   for (int j = 0; j < NTAPS; j++)
     if (taps[j].mode) tap_pins |= 1u << taps[j].clk | (taps[j].sel < NPINS ? 1u << taps[j].sel : 0);
 }
@@ -310,7 +338,35 @@ static int tap_on(u32 clk, u32 dat) {
   return -1;
 }
 
+static void pins_put(u32 out, u32 oe) {
+  u32 diff = ((out ^ pin_out) & (oe | pin_oe)) | (oe ^ pin_oe);
+  // A pin let go of, or taken back, reads what the circuit makes of it: the circuit must see that first.
+  u32 turned = (oe ^ pin_oe) & seen_mask;
+  pin_out = out;
+  pin_oe = oe;
+  if (!diff) return;
+  if (diff & seen_mask) rec_push(access_cycles(), diff, out, oe, 0, 0, 0);
+  if ((diff & stop_mask) || turned) stop_now(STOP_PINS);
+  if (diff & tap_pins) taps_edge(diff);
+  inputs_refresh();
+}
+
+// What the pins drive, from what their functions do, through the pads and overrides.
+INLINE u32 pins_out(u32 out) { return (((out ^ ov_out_inv) & ~ov_out_lo) | ov_out_hi) & PIN_MASK; }
+INLINE u32 pins_oe(u32 oe) { return (((oe ^ ov_oe_inv) & ~ov_oe_lo) | ov_oe_hi) & ~pad_od & PIN_MASK; }
+
+// PIO block `n` changed what it drives, and nothing else did.
+static void pins_refresh_pio(int n) {
+  spi_upto(access_cycles());
+  u32 m = sel_mask[F_PIO0 + n], out = 0, oe = 0;
+  pio_drive(n, &out, &oe);
+  pins_put((pin_out & ~m) | (pins_out(out) & m), (pin_oe & ~m) | (pins_oe(oe) & m));
+}
+
 static void pins_refresh(void) {
+  // SPI words under way have seen the pins as they were till now.
+  spi_upto(access_cycles());
+  spi_stale = 0;
   u32 fo[10] = {0}, fe[10] = {0};
   fo[F_SIO] = gpio_out;
   fe[F_SIO] = gpio_oe;
@@ -325,20 +381,7 @@ static void pins_refresh(void) {
     out |= fo[f] & sel_mask[f];
     oe |= fe[f] & sel_mask[f];
   }
-  out = ((out ^ ov_out_inv) & ~ov_out_lo) | ov_out_hi;
-  oe = ((oe ^ ov_oe_inv) & ~ov_oe_lo) | ov_oe_hi;
-  oe &= ~pad_od & PIN_MASK;
-  out &= PIN_MASK;
-  u32 diff = ((out ^ pin_out) & (oe | pin_oe)) | (oe ^ pin_oe);
-  // A pin let go of, or taken back, reads what the circuit makes of it: the circuit must see that first.
-  u32 turned = (oe ^ pin_oe) & seen_mask;
-  pin_out = out;
-  pin_oe = oe;
-  if (!diff) return;
-  if (diff & seen_mask) rec_push(access_cycles(), diff, out, oe, 0, 0, 0);
-  if ((diff & stop_mask) || turned) stop_now(STOP_PINS);
-  if (diff & tap_pins) taps_edge(diff);
-  inputs_refresh();
+  pins_put(pins_out(out), pins_oe(oe));
 }
 
 static u32 io_intr(int r) {
@@ -404,6 +447,10 @@ static void io_write(u32 r, u32 v) {
     if (bank > 2) return;
     if ((k >> 2) == 0) io_inte[bank][k & 3] = v;
     else if ((k >> 2) == 1) io_intf[bank][k & 3] = v;
+    io_irq_pins = 0;
+    for (int p = 0; p < NPINS; p++)
+      for (int b = 0; b < 3; b++)
+        if ((io_inte[b][p >> 3] >> ((p & 7) * 4)) & 15) io_irq_pins |= 1u << p;
   }
   update_irqs();
 }
@@ -636,7 +683,9 @@ static u32 periph_read_raw(u32 a) {
       if (r == 0x4) return psm_frce_off;
       if (r == 0xc) return 0x1ffff;
       break;
-    case 0x14000: return io_read(r);
+    case 0x14000:
+      pins_look();
+      return io_read(r);
     case 0x18000:
       if (r < 0x30) return (r & 4) ? qspi_ctrl[r >> 3] : 0;
       return 0;
@@ -683,7 +732,10 @@ static void periph_write_raw(u32 a, u32 v) {
       usb_ram_stored(a & 0xffc);
     }
     else if ((a & 0xfffff000u) == 0x50110000u) usb_write(a & 0xfff, v);
-    else if ((a & 0xfff00000u) == 0x50200000u || (a & 0xfff00000u) == 0x50300000u) pio_write((a >> 20) & 1, a & 0xfff, v);
+    else if ((a & 0xfff00000u) == 0x50200000u || (a & 0xfff00000u) == 0x50300000u) {
+      pio_write((a >> 20) & 1, a & 0xfff, v);
+      spi_settle();
+    }
     return;
   }
   u32 off = a - 0x40000000u;
@@ -706,7 +758,10 @@ static void periph_write_raw(u32 a, u32 v) {
         return;
       }
       break;
-    case 0x14000: io_write(r, v); return;
+    case 0x14000:
+      io_write(r, v);
+      spi_settle();
+      return;
     case 0x18000:
       if (r < 0x30 && (r & 4)) {
         qspi_ctrl[r >> 3] = v;
@@ -767,7 +822,8 @@ static void periph_write(u32 a, u32 v) {
   periph_write_raw(a, v);
   wr_alias = 0;
   when = saved;
-  dma_kick();
+  // (SPI says itself when DMA could move because of it.)
+  if ((a & ~0x3fffu) != 0x4003c000u && (a & ~0x3fffu) != 0x40040000u) dma_kick();
 }
 
 // ---------------------------------------------------------------- interrupt lines

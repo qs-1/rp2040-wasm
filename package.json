@@ -1,6 +1,6 @@
 {
   "name": "rp2040-wasm",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "An RP2040 (Raspberry Pi Pico) emulator in WebAssembly: both cores, the peripherals and USB, with a block JIT",
   "license": "MIT",
   "repository": {

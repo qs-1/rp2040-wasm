@@ -22,6 +22,7 @@ typedef struct {
   u32 forced;   // state machines holding a stalled instruction written to SMx_INSTR (EXEC_STALLED)
 } Pio;
 static Pio pio[2];
+static u32 pio_reads_mask, pio_reads_set = 1;  // see pio_reads
 
 static u32 sm_depth_tx(Sm *s) { return (s->shiftctrl >> 30) & 1 ? 8 : ((s->shiftctrl >> 31) & 1 ? 0 : 4); }
 static u32 sm_depth_rx(Sm *s) { return (s->shiftctrl >> 31) & 1 ? 8 : ((s->shiftctrl >> 30) & 1 ? 0 : 4); }
@@ -81,6 +82,7 @@ static void sm_restart(Sm *s) {
 
 static void pio_reset_block(int n) {
   Pio *p = &pio[n];
+  pio_reads_set = 0;
   memset(p, 0, sizeof *p);
   for (int k = 0; k < 4; k++) {
     Sm *s = &p->sm[k];
@@ -336,7 +338,7 @@ static void sm_step(Pio *p, int k, u64 t) {
   if (op != 3) sm_autopull(s);
   if (p->dirty) {
     p->dirty = 0;
-    pins_refresh();
+    pins_refresh_pio((int)(p - pio));
   }
   if (stall) {
     s->stalled = 1;
@@ -433,6 +435,35 @@ static void pio_sync(u64 t) {
 
 // Before what the pins read changes: the state machines see the old levels up to now.
 static void pio_before_input(void) { pio_sync(access_cycles()); }
+
+// The pins PIO programs may read: what the instructions of a block could, with each running state machine's pins.
+static u32 pio_ins_reads(u32 ins, Sm *s) {
+  u32 op = ins >> 13, arg = ins & 0xff, base = (s->pinctrl >> 15) & 31;
+  if (op == 0) return (arg >> 5) == 6 ? 1u << ((s->execctrl >> 24) & 31) : 0;  // JMP PIN
+  if (op == 1) return (arg >> 5 & 3) == 0 ? 1u << (arg & 31) : (arg >> 5 & 3) == 1 ? 1u << ((base + (arg & 31)) & 31) : 0;  // WAIT
+  if (op == 2 && !(arg >> 5)) {  // IN PINS
+    u32 n = arg & 31, m = n ? (1u << n) - 1 : ~0u;
+    return base ? m << base | m >> (32 - base) : m;
+  }
+  if (op == 3) return (arg >> 5) == 7 ? ~0u : 0;                     // OUT EXEC: any instruction at all
+  if (op == 5) return (arg & 7) == 0 || (arg >> 5) == 4 ? ~0u : 0;  // MOV from PINS, MOV EXEC
+  return 0;
+}
+static u32 pio_reads(void) {
+  if (pio_reads_set) return pio_reads_mask;
+  pio_reads_set = 1;
+  pio_reads_mask = 0;
+  for (int n = 0; n < 2; n++) {
+    Pio *p = &pio[n];
+    for (int k = 0; k < 4; k++) {
+      if (!((pio_running_sms(p) >> k) & 1)) continue;
+      Sm *s = &p->sm[k];
+      for (int i = 0; i < 32; i++) pio_reads_mask |= pio_ins_reads(p->instr[i], s);
+      if (s->exec_pending) pio_reads_mask |= pio_ins_reads(s->exec_instr, s);
+    }
+  }
+  return pio_reads_mask;
+}
 
 static u32 pio_read(int n, u32 r) {
   Pio *p = &pio[n];
@@ -556,6 +587,7 @@ static void pio_write(int n, u32 r, u32 v) {
   else if (r == 0x130) p->intf[0] = v & 0xfff;
   else if (r == 0x138) p->inte[1] = v & 0xfff;
   else if (r == 0x13c) p->intf[1] = v & 0xfff;
+  if (r < 0x010 || (r >= 0x048 && r < 0x128)) pio_reads_set = 0;
   pio_irq_changed();
   sm_fifo_changed();
 }

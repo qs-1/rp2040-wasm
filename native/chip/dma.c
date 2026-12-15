@@ -8,7 +8,6 @@
 
 typedef struct {
   u32 read, write, count, reload, ctrl;
-  u32 busy;
 } Dch;
 static Dch dch[DMA_CH];
 static u32 dma_intr, dma_inte[2], dma_intf[2];
@@ -18,6 +17,9 @@ static u32 sniff_ctrl, sniff_data;
 static u64 dma_t;      // cycle of the next transfer
 static u32 dma_rr;     // round robin
 static u32 dma_active; // inside a transfer: don't start another from it
+static u32 dma_on;     // the channels that are busy, a bit each
+static u32 dma_idle;   // none of them could move when last looked at: each waits for its request
+#define EACH_BUSY(i) for (u32 m_ = dma_on, i; m_ && (i = (u32)__builtin_ctz(m_), 1); m_ &= m_ - 1)
 
 static u32 dma_ints(int line) { return ((dma_intr & dma_inte[line]) | dma_intf[line]) & 0xfff; }
 static u32 dma_irq(int line) { return dma_ints(line) ? 1 : 0; }
@@ -66,8 +68,15 @@ static int dma_dreq(u32 treq) {
 
 // Whether any running channel is paced by `treq` (so a block knows to keep its DREQ moments).
 static int dma_uses(u32 treq) {
-  for (int i = 0; i < DMA_CH; i++)
-    if (dch[i].busy && ((dch[i].ctrl >> 15) & 0x3f) == treq) return 1;
+  EACH_BUSY(i)
+    if (((dch[i].ctrl >> 15) & 0x3f) == treq) return 1;
+  return 0;
+}
+
+// Whether a busy channel is paced by SPI port `i` (TREQ 16 and 17, or 18 and 19).
+static u32 dma_on_spi(int i) {
+  EACH_BUSY(k)
+    if (((dch[k].ctrl >> 16) & 0x1f) == 8 + (u32)i) return 1;
   return 0;
 }
 
@@ -125,7 +134,7 @@ static void dma_trigger(int i);
 
 static void dma_finish(int i) {
   Dch *c = &dch[i];
-  c->busy = 0;
+  dma_on &= ~(1u << i);
   if (!(c->ctrl & (1u << 21))) dma_intr |= 1u << i;
   u32 chain = (c->ctrl >> 11) & 15;
   if (chain != (u32)i && chain < DMA_CH) dma_trigger((int)chain);
@@ -145,7 +154,11 @@ static void dma_trigger(int i) {
     if (dma_t <= t) dma_t = t + 1;
   }
   c->count = c->reload;
-  c->busy = 1;
+  dma_on |= 1u << i;
+  dma_idle = 0;
+  // An SPI port it's paced by goes by events from here.
+  spi_upto(access_cycles());
+  spi_settle();
   if (!c->count) {
     dma_finish(i);
     return;
@@ -188,6 +201,9 @@ static void dma_catchup(u64 t) {
   if (cur) ev_core = cur;
   cur = 0;
   if (dma_t < t - (t > DMA_BATCH * 4 ? DMA_BATCH * 4 : t)) dma_t = t - (t > DMA_BATCH * 4 ? DMA_BATCH * 4 : t);
+  // What each channel was waiting for, if it has come, came now and not before.
+  if (dma_idle && dma_t < t) dma_t = t;
+  dma_idle = 0;
   int any = 0;
   while (dma_t <= t) {
     int pick = -1;
@@ -195,13 +211,16 @@ static void dma_catchup(u64 t) {
       for (int k = 0; k < DMA_CH; k++) {
         int i = (int)((dma_rr + k) % DMA_CH);
         Dch *c = &dch[i];
-        if (!c->busy || !(c->ctrl & 1)) continue;
+        if (!((dma_on >> i) & 1) || !(c->ctrl & 1)) continue;
         if (pass == 0 && !(c->ctrl & 2)) continue;
         if (!dma_dreq((c->ctrl >> 15) & 0x3f)) continue;
         pick = i;
         break;
       }
-    if (pick < 0) break;
+    if (pick < 0) {
+      dma_idle = 1;
+      break;
+    }
     dma_rr = (u32)pick + 1;
     when = dma_t;
     dma_move(pick);
@@ -211,9 +230,9 @@ static void dma_catchup(u64 t) {
   if (dma_t <= t) dma_t = t;
   // Still busy: come back in a while. A channel waiting on a timer comes back when it's due.
   u64 next = ~0ull;
-  for (int i = 0; i < DMA_CH; i++) {
+  EACH_BUSY(i) {
     Dch *c = &dch[i];
-    if (!c->busy || !(c->ctrl & 1)) continue;
+    if (!(c->ctrl & 1)) continue;
     u32 treq = (c->ctrl >> 15) & 0x3f;
     u64 at = ~0ull;
     if (treq >= 0x3b && treq <= 0x3e) {
@@ -234,20 +253,15 @@ static void dma_catchup(u64 t) {
 }
 
 static void dma_kick(void) {
-  if (dma_active) return;
-  for (int i = 0; i < DMA_CH; i++)
-    if (dch[i].busy) {
-      dma_catchup(access_cycles());
-      return;
-    }
+  if (!dma_active && dma_on) dma_catchup(access_cycles());
 }
 
 // A request line changed: only a channel it paces can move because of it.
 static void dma_kick_dreq(u32 a, u32 b) {
   if (dma_active) return;
-  for (int i = 0; i < DMA_CH; i++) {
+  EACH_BUSY(i) {
     u32 treq = (dch[i].ctrl >> 15) & 0x3f;
-    if (dch[i].busy && (treq == a || treq == b)) {
+    if (treq == a || treq == b) {
       dma_catchup(access_cycles());
       return;
     }
@@ -258,6 +272,7 @@ static void dma_event(u64 t) { dma_catchup(t); }
 
 static void dma_reset(void) {
   memset(dch, 0, sizeof dch);
+  dma_on = dma_idle = 0;
   for (int i = 0; i < DMA_CH; i++) dch[i].ctrl = (u32)i << 11;  // CHAIN_TO itself: no chain
   dma_intr = dma_inte[0] = dma_inte[1] = dma_intf[0] = dma_intf[1] = 0;
   memset(dma_timer, 0, sizeof dma_timer);
@@ -273,7 +288,7 @@ static u32 dma_read(u32 r) {
     int i = (int)(r >> 6);
     if (i >= DMA_CH) return 0;
     Dch *c = &dch[i];
-    u32 ctrl = c->ctrl | (c->busy ? 1u << 24 : 0);
+    u32 ctrl = c->ctrl | ((dma_on >> i) & 1 ? 1u << 24 : 0);
     switch (r & 0x3c) {
       case 0x00: case 0x14: case 0x28: case 0x3c: return c->read;
       case 0x04: case 0x18: case 0x2c: case 0x34: return c->write;
@@ -350,11 +365,11 @@ static void dma_write(u32 r, u32 v) {
       case 0x434: sniff_ctrl = v & 0xfff; break;
       case 0x438: sniff_data = v; break;
       case 0x444:
-        for (int i = 0; i < DMA_CH; i++)
-          if ((v >> i) & 1) dch[i].busy = 0;
+        dma_on &= ~v;
         break;
     }
   }
+  spi_settle();
   update_irqs();
   dma_catchup(access_cycles());
 }

@@ -176,8 +176,7 @@ static void uart_tap(int i, u32 byte) {
 #define QUANTUM_PIO 128
 
 static u32 pio_watched(void) {
-  if (!(pio_running_sms(&pio[0]) | pio_running_sms(&pio[1]))) return 0;
-  return (sel_mask[F_PIO0] | sel_mask[F_PIO1]) & stop_mask;
+  return (sel_mask[F_PIO0] | sel_mask[F_PIO1]) & stop_mask && (pio_running_sms(&pio[0]) | pio_running_sms(&pio[1]));
 }
 
 // Runs the chip for up to `cycles` of clk_sys; it stops early where a pin the
@@ -186,11 +185,16 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
   u64 target = now + cycles;
   u64 before = cores[0].instructions + cores[1].instructions;
   stop_flags = 0;
+  // The host may have changed what it watches.
+  cur = 0;
+  when = now;
+  spi_settle();
   while (now < target) {
     cur = 0;
     when = now;
     slice_end = ~0ull;
     events_run(now);
+    spi_upto(now);
     if (pending_reset) {
       chip_reset(0);
       stop_flags &= ~(u32)STOP_RESET;
@@ -239,6 +243,8 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
   when = now;
   slice_end = ~0ull;
   events_run(now);
+  spi_upto(now);
+  pins_look();
   u64 done = cores[0].instructions + cores[1].instructions - before;
   total_instructions += done;
   return (u32)done;
@@ -248,17 +254,13 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
 
 // A busy DMA channel working on [base, base + n): reading from it or writing to it, or only writing.
 static u32 dma_touches(u32 base, u32 n) {
-  for (int i = 0; i < DMA_CH; i++) {
-    Dch *c = &dch[i];
-    if (c->busy && (c->read - base < n || c->write - base < n)) return 1;
-  }
+  EACH_BUSY(i)
+    if (dch[i].read - base < n || dch[i].write - base < n) return 1;
   return 0;
 }
 static u32 dma_writes(u32 base, u32 n) {
-  for (int i = 0; i < DMA_CH; i++) {
-    Dch *c = &dch[i];
-    if (c->busy && c->write - base < n) return 1;
-  }
+  EACH_BUSY(i)
+    if (dch[i].write - base < n) return 1;
   return 0;
 }
 
@@ -275,13 +277,15 @@ static u32 pwm_any_on(void) {
 static u64 read_stable_until(u32 a, u64 t) {
   const u64 ever = ~0ull;
   switch (a >> 28) {
-    case 0x0:
-    case 0x1: return ever;
+    case 0x0: return ever;
+    case 0x1:  // the flash's controller is busy till its last frame is out
+      return (a >> 24) == 0x18 && t < ssi_busy_until ? ssi_busy_until : ever;
     case 0x2: return ever;  // what DMA writes to RAM is ruled out in idle_seen
     case 0xd: {
       u32 off = a & 0xfff;
       // GPIO_IN, GPIO_HI_IN: PIO and PWM move pins between events.
-      if (off == 0x004 || off == 0x008) return (pio_running_sms(&pio[0]) | pio_running_sms(&pio[1])) || pwm_any_on() ? t : ever;
+      // SPI words on demand move them at their own moments.
+      if (off == 0x004 || off == 0x008) return (pio_running_sms(&pio[0]) | pio_running_sms(&pio[1])) || pwm_any_on() || spi_moving() ? t : spi_due;
       return ever;
     }
     case 0xe:
@@ -297,18 +301,19 @@ static u64 read_stable_until(u32 a, u64 t) {
       // TIMERAWH, TIMERAWL; TIMEHR/TIMELR latch, so they're left alone.
       if (r == 0x24 || r == 0x28) {
         u64 us = cycles_to_us(t);
-        return us_to_cycles(r == 0x28 ? us + 1 : (us | 0xffffffffull) + 1);
+        return r == 0x28 ? us_to_cycles(us + 1) : timer_at(((us + timer_skew) | 0xffffffffull) + 1);
       }
       if (r == 0x08 || r == 0x0c) return t;
       return ever;
     case 0x40034000u:  // UART0
     case 0x40038000u:  // UART1
-    case 0x4003c000u:  // SPI0
-    case 0x40040000u:  // SPI1
     case 0x40044000u:  // I2C0
     case 0x40048000u:  // I2C1
     case 0x4004c000u:  // ADC
       return dma_touches(base, 0x4000) ? t : ever;
+    case 0x4003c000u:  // SPI0
+    case 0x40040000u:  // SPI1
+      return dma_touches(base, 0x4000) ? t : spi_at[base == 0x40040000u];
     case 0x50100000u:  // USB DPRAM: the controller writes it at its events
       return a < 0x50101000u && !dma_touches(0x50100000u, 0x1000) ? ever : t;
   }
@@ -322,14 +327,18 @@ static u64 read_stable_until(u32 a, u64 t) {
 // read could change, or anything else could reach it (an event, an interrupt, the other core at the end of the
 // turn), whole ones, so it reaches this read at the moment it would have: `skip` is added to its cycles.
 #define IDLE_LOOK 64
+typedef u64 __attribute__((may_alias, aligned(4))) u64a;
 static void idle_mark(Core *c, u32 a, u32 v, u64 t, u64 stable) {
   c->idle_pc = c->pc;
   c->idle_addr = a;
   c->idle_val = v;
   c->idle_t = t;
   c->idle_until = stable;
-  c->idle_stores = c->stores;
-  for (int i = 0; i < 15; i++) c->idle_r[i] = c->r[i];
+  // (Two at a time, written out: a loop would be made into a memory.copy, slow for so few.)
+#define R2(x, i) (*(u64a *)&(x)[i])
+  R2(c->idle_r, 0) = R2(c->r, 0), R2(c->idle_r, 2) = R2(c->r, 2), R2(c->idle_r, 4) = R2(c->r, 4);
+  R2(c->idle_r, 6) = R2(c->r, 6), R2(c->idle_r, 8) = R2(c->r, 8), R2(c->idle_r, 10) = R2(c->r, 10);
+  R2(c->idle_r, 12) = R2(c->r, 12), c->idle_r[14] = c->r[14];
   c->idle_nz = c->nz;
   c->idle_cf = c->cf;
   c->idle_vf = c->vf;
@@ -338,12 +347,22 @@ static void idle_mark(Core *c, u32 a, u32 v, u64 t, u64 stable) {
 }
 
 static u32 idle_same_r(const Core *c) {
-  for (int i = 0; i < 15; i++)
-    if (c->r[i] != c->idle_r[i]) return 0;
-  return 1;
+#define D2(i) (R2(c->r, i) ^ R2(c->idle_r, i))
+  return !(D2(0) | D2(2) | D2(4) | D2(6) | D2(8) | D2(10) | D2(12) | (c->r[14] ^ c->idle_r[14]));
 }
 
+// For tests, skipping can be turned off: it must change nothing but the time the host takes.
+static u32 idle_skip = 1;
+EXPORT(rp_test_idle_skip) void rp_test_idle_skip(u32 on) { idle_skip = on; }
+
 static void idle_seen(Core *c, u32 a, u32 v) {
+  // Once it stores something, what it was watching can't come round the same. Two reads with no store between
+  // them may be a loop: that's when to start looking, so a core that stores as it goes pays only for this.
+  if (c->stores != c->idle_stores || !idle_skip) {
+    c->idle_stores = c->stores;
+    c->idle_have = 0;
+    return;
+  }
   u64 t = c->cycles;
   u64 stable = read_stable_until(a, t);
   if (c->pc != c->idle_pc || a != c->idle_addr || !c->idle_have) {
@@ -352,21 +371,25 @@ static void idle_seen(Core *c, u32 a, u32 v) {
     if (!c->idle_have || ++c->idle_others > IDLE_LOOK) idle_mark(c, a, v, t, stable);
     return;
   }
-  if (v == c->idle_val && c->stores == c->idle_stores && !c->check && c->nz == c->idle_nz && c->cf == c->idle_cf &&
-      c->vf == c->idle_vf && idle_same_r(c)) {
-    u64 until = c->idle_until < stable ? c->idle_until : stable;
-    if (c->limit < until) until = c->limit;
-    if (ev_first < until) until = ev_first;
-    // What DMA writes to RAM, the loop could be reading without going through here.
-    if (dma_writes(0x20000000u, 0x10000000u)) until = t;
-    u64 period = t - c->idle_t;
-    if (period && until > t + period) {
-      u64 turns = (until - 1 - t) / period;
-      c->skip += turns * period;
-      t += turns * period;
-    }
+  if (v != c->idle_val || c->check || c->nz != c->idle_nz || c->cf != c->idle_cf || c->vf != c->idle_vf || !idle_same_r(c)) {
+    // What it waited for came, most likely.
+    c->idle_have = 0;
+    return;
   }
-  idle_mark(c, a, v, t, stable);
+  u64 until = c->idle_until < stable ? c->idle_until : stable;
+  if (c->limit < until) until = c->limit;
+  if (ev_first < until) until = ev_first;
+  u64 period = t - c->idle_t;
+  // What DMA writes to RAM, the loop could be reading without going through here.
+  if (period && until > t + period && !dma_writes(0x20000000u, 0x10000000u)) {
+    u64 left = until - 1 - t;
+    u64 turns = left >> 32 || period >> 32 ? left / period : (u32)left / (u32)period;
+    c->skip += turns * period;
+    t += turns * period;
+  }
+  c->idle_t = t;
+  c->idle_until = stable;
+  c->idle_others = 0;
 }
 
 // ---------------------------------------------------------------- host interface
@@ -376,6 +399,7 @@ EXPORT(rp_reset) void rp_reset(void) {
   now = 0;
   time_base_cycles = 0;
   time_base_us = 0;
+  timer_skew = 0;
   clk_sys_hz = 0;
   bad_count = bad_addr = bad_pc = 0;
   total_instructions = 0;
