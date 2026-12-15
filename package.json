@@ -3,6 +3,22 @@
   "version": "0.1.0",
   "description": "An RP2040 (Raspberry Pi Pico) emulator in WebAssembly: both cores, the peripherals and USB, with a block JIT",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qs-1/rp2040-wasm.git"
+  },
+  "homepage": "https://github.com/qs-1/rp2040-wasm#readme",
+  "bugs": "https://github.com/qs-1/rp2040-wasm/issues",
+  "keywords": [
+    "rp2040",
+    "raspberry-pi-pico",
+    "emulator",
+    "simulator",
+    "webassembly",
+    "cortex-m0",
+    "micropython",
+    "pio"
+  ],
   "type": "module",
   "exports": {
     ".": {
