@@ -120,6 +120,7 @@ typedef struct {
   u32 active_irq;
   // SysTick
   u32 syst_csr, syst_rvr, syst_cvr;
+  u64 syst_at, syst_us;  // when it was last counted on to, in cycles and in microseconds
   // SIO per core
   u32 div_dividend, div_divisor, div_quot, div_rem, div_csr;
   Interp interp[2];
@@ -823,18 +824,22 @@ static int check_exceptions(Core *c) {
 
 // ---------------------------------------------------------------- PPB (NVIC, SCB, SysTick)
 
+static void systick_upto(Core *c, u64 t);
+static void systick_changed(Core *c);
+
 static u32 ppb_read(Core *c, u32 a) {
   if (!c) return 0;
   u32 off = a & 0xffff;
   switch (off) {
     case 0xe010: {
+      systick_upto(c, access_cycles());
       u32 v = c->syst_csr;
       c->syst_csr &= ~(1u << 16);
       return v;
     }
     case 0xe014: return c->syst_rvr;
-    case 0xe018: return c->syst_cvr;
-    case 0xe01c: return 0xc0000000u;  // NOREF | SKEW (approximate)
+    case 0xe018: systick_upto(c, access_cycles()); return c->syst_cvr;
+    case 0xe01c: return 0;  // there's a reference clock, and TENMS isn't known
     case 0xe100: return c->nvic_enable;
     case 0xe180: return c->nvic_enable;
     case 0xe200: c->nvic_pending |= core_lines(c) & ~c->active_irq; return c->nvic_pending;
@@ -860,6 +865,7 @@ static u32 ppb_read(Core *c, u32 a) {
 static void ppb_write(Core *c, u32 a, u32 v) {
   if (!c) return;
   u32 off = a & 0xffff;
+  if (off >= 0xe010 && off < 0xe01c) systick_upto(c, access_cycles());
   switch (off) {
     case 0xe010: c->syst_csr = (c->syst_csr & (1u << 16)) | (v & 7); break;
     case 0xe014: c->syst_rvr = v & 0xffffff; break;
@@ -885,6 +891,7 @@ static void ppb_write(Core *c, u32 a, u32 v) {
     case 0xed1c: c->shpr2 = v & 0xc0000000u; break;
     case 0xed20: c->shpr3 = v & 0xc0c00000u; break;
   }
+  if (off >= 0xe010 && off < 0xe01c) systick_changed(c);
   if (off >= 0xe400 && off < 0xe420) c->ipr[(off - 0xe400) >> 2] = v & 0xc0c0c0c0u;
   c->check = 1;
 }
@@ -1506,16 +1513,29 @@ out:
 
 // ---------------------------------------------------------------- SysTick
 
-static void systick_advance(Core *c, u64 elapsed) {
-  if (!(c->syst_csr & 1) || !elapsed) return;
-  u64 period = (u64)c->syst_rvr + 1;
-  u64 cv = c->syst_cvr;
-  if (elapsed <= cv) {
-    c->syst_cvr = (u32)(cv - elapsed);
+// Counts core `c`'s on to `t`: in cycles, or (CLKSOURCE 0) in the watchdog's 1 us ticks (datasheet 2.4.5.1.1).
+static void systick_upto(Core *c, u64 t) {
+  if (t <= c->syst_at) return;
+  u64 us = cycles_to_us(t);
+  u64 n = (c->syst_csr & 4) ? t - c->syst_at : us - c->syst_us;
+  c->syst_at = t;
+  c->syst_us = us;
+  if (!(c->syst_csr & 1) || !n) return;
+  if (n < c->syst_cvr) {
+    c->syst_cvr -= (u32)n;
     return;
   }
-  u64 rest = elapsed - cv;
-  c->syst_cvr = (u32)(c->syst_rvr - ((rest - 1) % period));
+  // It reaches 0 on its way down; the tick after that it starts again from RVR, if that isn't 0.
+  u32 reached = c->syst_cvr != 0;
+  n -= c->syst_cvr;
+  c->syst_cvr = 0;
+  if (n && c->syst_rvr) {
+    u64 period = (u64)c->syst_rvr + 1;
+    if (n >= period) reached = 1;
+    n %= period;
+    c->syst_cvr = n ? (u32)(c->syst_rvr - (n - 1)) : 0;
+  }
+  if (!reached) return;
   c->syst_csr |= 1u << 16;
   if (c->syst_csr & 2) {
     c->pendst = 1;
@@ -1523,9 +1543,11 @@ static void systick_advance(Core *c, u64 elapsed) {
   }
 }
 
+// The cycle core `c`'s next interrupts it at.
 static u64 systick_next(Core *c) {
-  if ((c->syst_csr & 3) != 3) return ~0ull;
-  return now + c->syst_cvr + 1;
+  if ((c->syst_csr & 3) != 3 || !(c->syst_cvr | c->syst_rvr)) return ~0ull;
+  u64 n = c->syst_cvr ? c->syst_cvr : (u64)c->syst_rvr + 1;
+  return (c->syst_csr & 4) ? c->syst_at + n : us_to_cycles(c->syst_us + n);
 }
 
 #include "chip/sched.c"
@@ -1536,6 +1558,8 @@ static u64 systick_next(Core *c) {
 #include "chip/pio.c"
 #include "chip/dma.c"
 #include "chip/usb.c"
+static void systick_changed(Core *c) { cut_slice(systick_next(c)); }
+
 #include "chip/host.c"
 
 // ---------------------------------------------------------------- test hooks (differential fuzzing)

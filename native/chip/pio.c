@@ -665,7 +665,11 @@ static void pio_write(int n, u32 r, u32 v) {
           u32 d = s->delay;
           s->delay = 0;
           s->stalled = 0;
+          // An IRQ WAIT it was stalled on is left behind by a jump, or replaced by another IRQ.
+          u32 pc = s->pc, op = (v >> 13) & 7, waiting = s->irq_waiting;
+          if (op == 6) s->irq_waiting = 0;
           sm_step(p, k, t);
+          if (waiting && op != 6 && (op == 0 || s->pc != pc)) s->irq_waiting = 0;
           if (!s->stalled) s->delay = d;
           else {
             // Latched till it completes (EXEC_STALLED); a disabled state machine tries it from the next cycle.
@@ -680,7 +684,10 @@ static void pio_write(int n, u32 r, u32 v) {
   else if (r == 0x130) p->intf[0] = v & 0xfff;
   else if (r == 0x138) p->inte[1] = v & 0xfff;
   else if (r == 0x13c) p->intf[1] = v & 0xfff;
-  if (r < 0x010 || (r >= 0x048 && r < 0x128)) pio_reads_set = 0;
+  if (r < 0x010 || (r >= 0x048 && r < 0x128)) {
+    pio_reads_set = 0;
+    pwm_followed();
+  }
   pio_irq_changed();
   sm_fifo_changed();
 }

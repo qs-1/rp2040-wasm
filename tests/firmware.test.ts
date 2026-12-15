@@ -1,7 +1,7 @@
 // Real firmware: MicroPython (tests/fixtures/micropython.uf2, the official v1.29.0 build), through the API.
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { RP2040 } from '../src/index.mjs';
+import { RP2040, uf2Blocks } from '../src/index.mjs';
 
 const uf2 = readFileSync('tests/fixtures/micropython.uf2');
 
@@ -68,4 +68,17 @@ describe.each([false, true])('MicroPython, JIT %s', (jit) => {
     // 1.65 V of 3.3: 2048 of 4096, scaled to 16 bits
     expect(until(chip, ' pin 1\r\n')).toMatch(/adc 12[789] pin 1/);
   });
+});
+
+it("a .uf2 for several chips gives only the RP2040's blocks", () => {
+  const block = (family: number, flags: number, byte: number) => {
+    const b = Buffer.alloc(512);
+    [0x0a324655, 0x9e5d5157, flags, 0x10000000, 256, 0, 1, family].forEach((v, i) => b.writeUInt32LE(v >>> 0, i * 4));
+    return b.fill(byte, 32, 288);
+  };
+  const [rp2040, rp2350] = [0xe48bff56, 0xe48bff59];
+  const said = uf2Blocks(
+    Buffer.concat([block(rp2040, 0x2000, 1), block(rp2350, 0x2000, 2), block(rp2040, 0x2001, 3), block(0, 0, 4)]),
+  );
+  expect(said.map((b) => b.data[0])).toEqual([1, 4]); // not the Pico 2's, nor one that isn't for the flash
 });

@@ -1,5 +1,5 @@
 // Registers against the RP2040 datasheet, through the debug exports: one check for each bug found by running
-// rp2040js's tests against this core.
+// rp2040js's tests, Raspberry Pi's own SDK tests and examples, and other people's firmware against this core.
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
@@ -11,6 +11,7 @@ interface Chip {
   wr(a: number, v: number): void;
   run(cycles: number): void;
   clkSys(): number;
+  flash: Uint8Array;
 }
 
 /** Both cores halted and every block out of reset: the peripherals as firmware would find them. */
@@ -25,6 +26,7 @@ function chip(): Chip {
     wr: (a, v) => x.rp_dbg_write(0, a, v >>> 0, 4),
     run: (n) => x.rp_run(n),
     clkSys: () => x.rp_clk_sys() >>> 0,
+    flash: new Uint8Array(x.memory.buffer, x.rp_flash(), x.rp_flash_size()),
   };
   c.wr(0x4000c000 | 0x3000, 0x01ffffff); // RESETS: everything out of reset
   return c;
@@ -158,6 +160,25 @@ describe('PIO (datasheet 3.5.4, FDEBUG, CTRL, SMx_INSTR)', () => {
     c.run(4);
     expect(c.rd(FLEVEL) & 15).toBe(0);
   });
+
+  it('a jump written to SMx_INSTR leaves an IRQ WAIT behind: the next one waits afresh', () => {
+    const c = chip();
+    const [IRQ, SET_IRQ_WAIT] = [PIO + 0x30, 0xc020];
+    c.wr(INSTR_MEM, SET_IRQ_WAIT); // irq wait 0
+    c.wr(INSTR_MEM + 4, JMP(1));
+    c.wr(CTRL, 1);
+    c.run(20);
+    for (let i = 0; i < 3; i++) {
+      expect(c.rd(IRQ)).toBe(1);
+      expect(c.rd(ADDR)).toBe(0); // stalled there
+      c.wr(INSTR, JMP(1));
+      c.wr(IRQ, 1); // cleared
+      c.run(20);
+      expect([c.rd(IRQ), c.rd(ADDR)]).toEqual([0, 1]);
+      c.wr(INSTR, JMP(0));
+      c.run(20);
+    }
+  });
 });
 
 describe('interrupts', () => {
@@ -180,6 +201,31 @@ describe('interrupts', () => {
     expect(c.rd(0xe000ed1c)).toBe(0xc0000000);
     c.wr(0xe000ed20, 0xffffffff);
     expect(c.rd(0xe000ed20)).toBe(0xc0c00000);
+  });
+
+  it('SysTick counts clk_sys, or with CLKSOURCE 0 the 1 us tick, and it is at 0 for one count (2.4.5.1.1)', () => {
+    const c = chip();
+    c.wr(0x40008030, 2); // clk_ref, which clk_sys follows: xosc, 12 MHz
+    const [CSR, RVR, CVR, ICSR] = [0xe000e010, 0xe000e014, 0xe000e018, 0xe000ed04];
+    expect(c.rd(0xe000e01c)).toBe(0); // SYST_CALIB: there is a reference clock
+    c.wr(RVR, 99);
+    c.wr(CVR, 0);
+    c.wr(CSR, 5);
+    const seen = [];
+    for (let i = 0; i < 4; i++, c.run(1)) seen.push(c.rd(CVR));
+    expect(seen).toEqual([0, 99, 98, 97]);
+    c.run(96); // 100 after it was at 0
+    expect(c.rd(CVR)).toBe(0);
+    expect(c.rd(CSR) >>> 16).toBe(1); // COUNTFLAG, cleared by the read
+    expect(c.rd(CSR) >>> 16).toBe(0);
+    c.wr(CSR, 0);
+    c.wr(CVR, 0);
+    c.wr(CSR, 3); // ENABLE, TICKINT
+    c.run(12 * 50);
+    expect(c.rd(CVR)).toBe(50);
+    expect(c.rd(ICSR) & (1 << 26)).toBe(0);
+    c.run(12 * 51);
+    expect(c.rd(ICSR) & (1 << 26)).toBe(1 << 26); // PENDSTSET
   });
 });
 
@@ -207,6 +253,44 @@ describe('PWM', () => {
     c.run(150);
     expect(c.rd(INTR) & 1).toBe(1);
   });
+
+  it('a counter past TOP counts on to 0xffff, then wraps', () => {
+    const c = chip();
+    c.wr(TOP, 100);
+    c.wr(CTR, 1234);
+    expect(c.rd(CTR)).toBe(1234);
+    c.wr(CSR, 1);
+    c.run(1000);
+    expect(c.rd(CTR)).toBe(2234);
+    expect(c.rd(INTR) & 1).toBe(0);
+    c.run(65536 - 2234 + 50);
+    expect(c.rd(CTR)).toBe(50);
+    expect(c.rd(INTR) & 1).toBe(1);
+  });
+
+  it('phase-correct counting is at TOP and at 0 twice: a period of 2 (TOP + 1) (4.5.2.6)', () => {
+    const c = chip();
+    c.wr(TOP, 3);
+    c.wr(CSR, 3); // EN, PH_CORRECT
+    const seen = [];
+    for (let i = 0; i < 17; i++, c.run(1)) seen.push(c.rd(CTR));
+    expect(seen).toEqual([0, 1, 2, 3, 3, 2, 1, 0, 0, 1, 2, 3, 3, 2, 1, 0, 0]);
+  });
+
+  it('GPIO_IN and the GPIO interrupts follow its pins with nothing else watching', () => {
+    const c = chip();
+    c.wr(0x40014004 + 8 * 16, 4); // GPIO16: PWM0 A
+    c.wr(TOP, 999);
+    c.wr(0x4005000c, 500); // CC
+    c.wr(CSR, 1);
+    const high = () => (c.rd(0xd0000004) >>> 16) & 1;
+    expect(high()).toBe(1);
+    c.run(600);
+    expect(high()).toBe(0);
+    c.wr(0x40014108, 8); // PROC0_INTE2: GPIO16's rising edge
+    c.run(500);
+    expect(c.rd(0x400140f8) & 8).toBe(8); // INTR2
+  });
 });
 
 describe('DMA', () => {
@@ -223,6 +307,54 @@ describe('DMA', () => {
     expect(c.rd(0x5000000c) & (1 << 24)).toBe(0);
     expect([0, 1, 2, 3].map((i) => c.rd(0x20002000 + 4 * i))).toEqual([0x100, 0x101, 0x102, 0x103]);
   });
+
+  it('a null trigger interrupts with IRQ_QUIET, and only then (2.5.2.3)', () => {
+    const c = chip();
+    const CTRL = 1 | (2 << 2) | (0x3f << 15);
+    c.wr(0x50000010, CTRL); // CH0_AL1_CTRL: no trigger
+    c.wr(0x5000003c, 0); // CH0_AL3_READ_ADDR_TRIG
+    expect(c.rd(0x50000400)).toBe(0); // INTR
+    c.wr(0x50000010, CTRL | (1 << 21));
+    c.wr(0x5000003c, 0);
+    expect(c.rd(0x50000400)).toBe(1);
+  });
+
+  it('a pacing timer makes its requests at X/Y of clk_sys, however fast (TIMER0)', () => {
+    for (const [x, y] of [[1, 7], [1, 32], [3, 100], [1, 1000]]) {
+      const c = chip();
+      c.wr(0x50000420, (x << 16) | y);
+      c.wr(0x50000000, 0x20001000);
+      c.wr(0x50000004, 0x20002000);
+      c.wr(0x50000008, 1_000_000);
+      c.wr(0x5000000c, 1 | (2 << 2) | (0x3b << 15));
+      c.run(100_000);
+      expect(Math.abs(1_000_000 - c.rd(0x50000008) - (100_000 * x) / y)).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it("reads the flash in bulk from the SSI at its request, as the SDK's flash/ssi_dma does", () => {
+    const c = chip();
+    for (let i = 0; i < 64; i++) c.flash[0x100 + i] = i;
+    const SSI = 0x18000000;
+    c.wr(SSI + 0x08, 0); // SSIENR
+    c.wr(SSI + 0x14, 2); // BAUDR
+    c.wr(SSI + 0x00, (2 << 21) | (31 << 16) | (3 << 8)); // CTRLR0: quad, 32 bits, EEPROM read
+    c.wr(SSI + 0xf4, (8 << 2) | (4 << 11) | 2); // SPI_CTRLR0: an address and mode bits, no instruction
+    c.wr(SSI + 0x04, 15); // CTRLR1: 16 words
+    c.wr(SSI + 0x4c, 3); // DMACR
+    c.wr(SSI + 0x08, 1);
+    c.wr(0x50000000, SSI + 0x60);
+    c.wr(0x50000004, 0x20002000);
+    c.wr(0x50000008, 16);
+    c.wr(0x5000000c, 1 | (2 << 2) | (1 << 5) | (39 << 15) | (1 << 22)); // DREQ_XIP_SSIRX, BSWAP
+    c.wr(SSI + 0x60, (0x100 << 8) | 0xa0);
+    c.run(100);
+    expect(c.rd(0x5000000c) & (1 << 24)).toBe(1 << 24); // a word each 16 cycles: not done yet
+    c.run(300);
+    expect(c.rd(0x5000000c) & (1 << 24)).toBe(0);
+    expect(c.rd(0x20002000)).toBe(0x03020100);
+    expect(c.rd(0x20002000 + 60)).toBe(0x3f3e3d3c);
+  });
 });
 
 describe('clocks', () => {
@@ -232,5 +364,37 @@ describe('clocks', () => {
     expect(c.clkSys()).toBe(12_000_000);
     c.wr(0x40008040, 0);
     expect(c.clkSys()).toBe(Math.floor(12_000_000 / 65536));
+  });
+
+  it("a PLL that's off isn't locked, and CLK_SYS_RESUS runs clk_sys from clk_ref when its PLL stops", () => {
+    const c = chip();
+    const PLL = 0x40028000;
+    expect(c.rd(PLL) >>> 31).toBe(0);
+    c.wr(0x40008030, 2); // clk_ref: xosc
+    c.wr(PLL + 8, 125);
+    c.wr(PLL + 4, 4);
+    c.wr(PLL + 12, (6 << 16) | (2 << 12));
+    expect(c.rd(PLL) >>> 31).toBe(1);
+    c.wr(0x4000803c, 1); // clk_sys: aux, pll_sys
+    expect(c.clkSys()).toBe(125_000_000);
+    c.wr(0x400080bc, 1); // INTE
+    c.wr(0x40008078, 0x106); // CLK_SYS_RESUS_CTRL: ENABLE
+    c.wr(PLL + 4, 0x2d);
+    expect(c.clkSys()).toBe(12_000_000);
+    expect(c.rd(0x4000807c)).toBe(1); // RESUSSED
+    expect(c.rd(0xe000e200) & (1 << 17)).toBe(1 << 17); // CLOCKS_IRQ
+    c.wr(0x4000803c, 0);
+    c.wr(0x40008078, 0x10106); // CLEAR
+    expect(c.rd(0x4000807c)).toBe(0);
+  });
+});
+
+describe('ADC', () => {
+  it('START_MANY goes on converting', () => {
+    const c = chip();
+    c.wr(0x4004c008, 1); // FCS: the FIFO
+    c.wr(0x4004c000, 1 | 8); // CS: EN, START_MANY
+    c.run(100_000);
+    expect((c.rd(0x4004c008) >> 16) & 15).toBe(4); // it's full
   });
 });

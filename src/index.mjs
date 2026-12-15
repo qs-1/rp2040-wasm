@@ -8,6 +8,10 @@ export const wasmUrl = new URL('../dist/rp2040.wasm', import.meta.url);
 export const romUrl = new URL('../dist/bootrom-b2.bin', import.meta.url);
 
 const FLASH = 0x10000000;
+/** UF2: flags for blocks that don't go in the flash and for those that name their chip, and the RP2040's name. */
+const NOT_FLASH = 0x1;
+const HAS_FAMILY = 0x2000;
+const RP2040_FAMILY = 0xe48bff56;
 const ROM_SIZE = 16384;
 const TAP_MODES = { off: 0, serial: 1, i2s: 2 };
 
@@ -38,6 +42,9 @@ export function uf2Blocks(bytes) {
   const out = [];
   for (let o = 0; o + 512 <= bytes.length; o += 512) {
     if (view.getUint32(o, true) !== 0x0a324655 || view.getUint32(o + 4, true) !== 0x9e5d5157) continue;
+    // One file can hold programs for several chips (the Pico and the Pico 2): the boot ROM takes its own blocks.
+    const flags = view.getUint32(o + 8, true);
+    if (flags & NOT_FLASH || (flags & HAS_FAMILY && view.getUint32(o + 28, true) !== RP2040_FAMILY)) continue;
     const size = view.getUint32(o + 16, true);
     if (size > 476) continue;
     out.push({ address: view.getUint32(o + 12, true), data: bytes.subarray(o + 32, o + 32 + size) });

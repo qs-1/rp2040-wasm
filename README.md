@@ -121,4 +121,5 @@ as a breakpoint, but ARMv6-M makes it a HardFault. It clears a pending interrupt
 drops, but the NVIC keeps it pending. And it runs only core 0.
 
 Known gaps: past 2 MB the flash reads 0, where a real 2 MB chip repeats its contents. PIO's OUT_STICKY isn't
-modelled. An SVC while PRIMASK is set doesn't escalate to HardFault. The USB controller works only as a device.
+modelled. An SVC while PRIMASK is set doesn't escalate to HardFault. A UF2 that loads only into RAM (`no_flash`)
+doesn't run. The USB controller works only as a device.
