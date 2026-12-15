@@ -64,13 +64,30 @@ export class RP2040 {
   runCycles(cycles: number): void;
 
   readonly pins: Pins;
-  /** Something outside drives the pins in `mask` to `levels`; the rest are left to the chip and its pulls. */
+  /** The host drives the pins in `mask` to `levels`, as a push-pull output would. drive(0, 0) releases them. */
   drive(mask: number, levels: number): void;
+  /** The level on each pin, worked out from the chip, the host and the devices. */
+  readonly wires: number;
   /**
    * Hands changes on the pins in `mask` to onChange. A change on a `stop` pin also ends the chip's stretch at that
    * moment, so onChange can drive an answer before the chip reads the pin again.
    */
   watch(mask: number, stop?: number): void;
+  /**
+   * Puts a device on the pins (src/devices.mjs has I2C, SPI and UART ones). It hears every change of level on
+   * `pins`, and can drive the pins in `drives`: set(gpio, null) releases a pin, so a device can drive open-drain
+   * lines. It adds pull-ups on `pullUp`. On a wire, a low wins; a wire nothing drives follows its pulls, or keeps
+   * its level. A change on a `stop` pin halts the chip at that moment, until onLevels has answered.
+   */
+  connect(device: {
+    pins?: number;
+    drives?: number;
+    pullUp?: number;
+    stop?: number;
+    onLevels?: ((levels: number, changed: number, timeUs: number) => void) | null;
+  }): { set(gpio: number, level: 0 | 1 | null): void; disconnect(): void };
+  /** Calls `fn` when the chip's time reaches `timeUs`, during run, for a device that keeps its own time. */
+  at(timeUs: number, fn: () => void): void;
   /** Tap `i` (0-3) reads a bus off the pins and hands each word to onChange. `select` 31: none. */
   tap(i: number, bus: { mode?: 'serial' | 'i2s' | 'off'; clock?: number; data?: number; select?: number }): void;
   /** ADC input `channel` (0-3: GP26-29) at `volts`. */

@@ -53,6 +53,15 @@ export class RP2040 {
     this.exports = instance.exports;
     this.onChange = null;
     this.typed = [];
+    /** Devices on the pins (connect), the host's own drive and watch, and what the pins were last resolved to. */
+    this.links = new Set();
+    this.own = { mask: 0, levels: 0, watch: 0, stop: 0 };
+    this.levels = 0;
+    this.given = -1;
+    this.ext = -1;
+    this.settling = false;
+    /** Host callbacks due at chip times (at). */
+    this.timers = [];
     const x = this.exports;
     const romView = new Uint8Array(x.memory.buffer, x.rp_rom(), ROM_SIZE);
     if (rom) {
@@ -94,6 +103,9 @@ export class RP2040 {
   reset() {
     this.exports.rp_reset();
     this.typed.length = 0;
+    this.timers.length = 0;
+    this.given = this.ext = -1;
+    this.rewire();
   }
 
   /** Chip time since power-on, µs. */
@@ -110,32 +122,49 @@ export class RP2040 {
     return this.exports.rp_clk_sys() >>> 0;
   }
 
-  /** Runs the chip on by `us` of its time, handing each change it makes to onChange. */
+  /** Runs the chip on by `us` of its time, handing each change it makes to onChange and the devices. */
   run(us) {
     const x = this.exports;
     const end = x.rp_now_us() + us;
-    for (let now = x.rp_now_us(); now < end; now = x.rp_now_us()) {
+    for (;;) {
+      this.fire();
       this.feed();
+      const now = x.rp_now_us();
+      if (now >= end) break;
+      const next = Math.min(end, this.timers.length ? this.timers[0].t : Infinity);
       const hz = x.rp_clk_sys() || 12e6;
-      x.rp_run(Math.max(1, Math.min(0x7fffffff, Math.ceil(((end - now) * hz) / 1e6))));
+      x.rp_run(Math.max(1, Math.min(0x7fffffff, Math.ceil(((next - now) * hz) / 1e6))));
       this.jit?.pump();
       this.drain();
     }
-    this.feed();
   }
 
   /** Runs the chip `cycles` clk_sys cycles on. */
   runCycles(cycles) {
     const x = this.exports;
-    let left = cycles;
-    while (left > 0) {
+    const end = this.cycles + cycles;
+    for (;;) {
+      this.fire();
       this.feed();
-      const before = this.cycles;
-      x.rp_run(Math.min(left, 0x7fffffff));
+      const now = this.cycles;
+      if (now >= end) break;
+      let n = end - now;
+      if (this.timers.length) {
+        const hz = x.rp_clk_sys() || 12e6;
+        n = Math.min(n, Math.max(1, Math.ceil(((this.timers[0].t - x.rp_now_us()) * hz) / 1e6)));
+      }
+      x.rp_run(Math.min(n, 0x7fffffff));
       this.jit?.pump();
       this.drain();
-      left -= this.cycles - before;
     }
+  }
+
+  /** Calls `fn` when the chip's time reaches `timeUs` (during run). */
+  at(timeUs, fn) {
+    const t = this.timers;
+    let i = t.length;
+    while (i && t[i - 1].t > timeUs) i--;
+    t.splice(i, 0, { t: timeUs, fn });
   }
 
   // ------------------------------------------------------------ pins
@@ -152,19 +181,65 @@ export class RP2040 {
     };
   }
 
-  /** Something outside drives the pins in `mask` to `levels`; the others are left to the chip and its pulls. */
+  /** The host drives the pins in `mask` to `levels`, as a push-pull output would; drive(0, 0) lets them go. */
   drive(mask, levels) {
-    const x = this.exports;
-    x.rp_pins_ext(mask >>> 0);
-    x.rp_set_inputs((levels & mask) >>> 0);
+    this.own.mask = mask >>> 0;
+    this.own.levels = levels >>> 0;
+    this.rewire();
   }
 
   /**
-   * Notes changes on the pins in `mask`, handed to onChange as run() goes. Changes on `stop` pins also end the
-   * chip's stretch at that moment, so onChange can answer (drive) before the chip reads the pin again.
+   * Hands changes on the pins in `mask` to onChange. A change on a `stop` pin also ends the chip's stretch at that
+   * moment, so onChange can drive an answer before the chip reads the pin again.
    */
   watch(mask, stop = 0) {
-    this.exports.rp_pins_seen(mask >>> 0, stop >>> 0);
+    this.own.watch = mask >>> 0;
+    this.own.stop = stop >>> 0;
+    this.rewire();
+  }
+
+  /** Levels on the pins as resolved from the chip, the host and the devices: bit n for GPIO n. */
+  get wires() {
+    return this.levels;
+  }
+
+  /**
+   * Puts a device on the pins: it hears every change of level on `pins` and can drive `drives` (low and high, or
+   * only low for open drain), with pull-ups on `pullUp`. A level change on a `stop` pin halts the chip there till
+   * the device has answered. See src/devices.mjs for I2C, SPI and UART devices built on this.
+   */
+  connect({ pins = 0, drives = 0, pullUp = 0, stop = 0, onLevels = null }) {
+    const chip = this;
+    const link = {
+      pins: pins >>> 0,
+      drives: drives >>> 0,
+      pullUp: pullUp >>> 0,
+      stop: stop >>> 0,
+      oe: 0,
+      out: 0,
+      onLevels,
+      /** Drives `gpio` to 0 or 1, or lets it go (null). */
+      set(gpio, level) {
+        const bit = 1 << gpio;
+        if (!(this.drives & bit)) throw new Error(`GPIO ${gpio} isn't one this device drives`);
+        const oe = level === null ? this.oe & ~bit : this.oe | bit;
+        const out = level ? this.out | bit : this.out & ~bit;
+        if (oe === this.oe && out === this.out) return;
+        this.oe = oe;
+        this.out = out;
+        // Inside a device's onLevels, the settling going on takes this in.
+        if (chip.settling) return;
+        chip.settle(chip.exports.rp_now_us());
+        chip.apply();
+      },
+      disconnect() {
+        chip.links.delete(link);
+        chip.rewire();
+      },
+    };
+    this.links.add(link);
+    this.rewire();
+    return link;
   }
 
   /**
@@ -252,23 +327,102 @@ export class RP2040 {
     this.typed.splice(0, n);
   }
 
+  fire() {
+    const now = this.exports.rp_now_us();
+    while (this.timers.length && this.timers[0].t <= now) this.timers.shift().fn();
+  }
+
+  /** Works out which pins the host gives levels for and which it sees, after a change in who's on them. */
+  rewire() {
+    const x = this.exports;
+    let ext = this.own.mask;
+    let seen = this.own.watch;
+    let stop = this.own.stop;
+    for (const l of this.links) {
+      ext |= l.drives | l.pullUp;
+      seen |= l.pins;
+      stop |= l.stop;
+    }
+    x.rp_pins_seen((seen | ext) >>> 0, stop >>> 0);
+    if (ext !== this.ext) {
+      this.ext = ext;
+      this.given = -1;
+    }
+    this.settle(x.rp_now_us());
+    this.apply();
+  }
+
+  /**
+   * The level on each pin from everything driving it: a low wins (open drain, and a fault between push-pull
+   * outputs is left to the program); undriven, a pull-up or pull-down; with neither, it keeps its level.
+   */
+  resolve(out, oe, pu, pd) {
+    let low = oe & ~out;
+    let high = oe & out;
+    let up = pu & ~pd;
+    const own = this.own;
+    low |= own.mask & ~own.levels;
+    high |= own.mask & own.levels;
+    for (const l of this.links) {
+      low |= l.oe & ~l.out;
+      high |= l.oe & l.out;
+      up |= l.pullUp;
+    }
+    const free = ~(low | high);
+    const down = pd & ~pu & ~up;
+    return ((high & ~low) | (free & up) | (free & ~up & ~down & this.levels)) >>> 0;
+  }
+
+  /** Resolves the pins and tells each device of a change on its pins, till nothing more changes. */
+  settle(timeUs, state = null) {
+    const x = this.exports;
+    const [out, oe, pu, pd] = state ?? [x.rp_pin_out(), x.rp_pin_oe(), x.rp_pull_up(), x.rp_pull_down()];
+    this.settling = true;
+    try {
+      for (let i = 0; i < 16; i++) {
+        const levels = this.resolve(out, oe, pu, pd);
+        const changed = levels ^ this.levels;
+        this.levels = levels;
+        if (!changed) return;
+        for (const l of this.links) if (l.onLevels && changed & l.pins) l.onLevels(levels, changed & l.pins, timeUs);
+      }
+    } finally {
+      this.settling = false;
+    }
+  }
+
+  /** Gives the chip the levels on the pins the host has a say in. */
+  apply() {
+    const x = this.exports;
+    const v = this.levels & this.ext;
+    if (v === this.given) return;
+    if (this.given === -1) x.rp_pins_ext(this.ext >>> 0);
+    this.given = v;
+    x.rp_set_inputs(v >>> 0);
+  }
+
   drain() {
     const x = this.exports;
     const n = x.rp_rec_n();
-    if (!n) return;
-    const on = this.onChange;
-    if (on) {
+    if (n) {
+      const on = this.onChange;
       const w = new Uint32Array(x.memory.buffer, x.rp_recs(), n * 8).slice();
+      // (A full buffer ends rp_run early; run() then goes on.)
+      x.rp_rec_clear();
+      let pu = x.rp_pull_up() >>> 0;
+      let pd = x.rp_pull_down() >>> 0;
       for (let i = 0; i < n; i++) {
         const r = i * 8;
         const timeUs = x.rp_us_at(w[r], w[r + 1]);
         const kind = w[r + 5];
         const a = w[r + 6];
         const b = w[r + 7];
-        if (kind === 1) on({ kind: 'word', timeUs, tap: a & 0xff, bits: (a >> 8) & 0xff, value: b & 0xff });
-        else if (kind === 3) on({ kind: 'word', timeUs, tap: a & 0xff, channel: (a >> 8) & 0xff, bits: a >>> 16, value: b });
-        else
-          on({
+        if (kind === 1) on?.({ kind: 'word', timeUs, tap: a & 0xff, bits: (a >> 8) & 0xff, value: b & 0xff });
+        else if (kind === 3) on?.({ kind: 'word', timeUs, tap: a & 0xff, channel: (a >> 8) & 0xff, bits: a >>> 16, value: b });
+        else {
+          if (kind === 2) [pu, pd] = [a, b];
+          this.settle(timeUs, [w[r + 3], w[r + 4], pu, pd]);
+          on?.({
             kind: kind === 2 ? 'pulls' : 'pins',
             timeUs,
             changed: w[r + 2],
@@ -276,9 +430,10 @@ export class RP2040 {
             oe: w[r + 4],
             ...(kind === 2 ? { pullUp: a, pullDown: b } : {}),
           });
+        }
       }
     }
-    // (A full buffer ends rp_run early; run() then goes on.)
-    x.rp_rec_clear();
+    this.settle(x.rp_now_us());
+    this.apply();
   }
 }

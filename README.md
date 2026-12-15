@@ -26,7 +26,31 @@ console.log(new TextDecoder().decode(chip.serialRead()));
 ```
 
 `node examples/run-uf2.mjs program.uf2 [seconds]` runs a .uf2 and prints its USB serial and UART0 output.
-Typing goes to the USB serial port.
+Typing goes to the USB serial port. `node examples/i2c-sensor.mjs` has MicroPython read a temperature sensor
+written in JavaScript.
+
+### Devices (`src/devices.mjs`)
+
+Simulated parts for a program to talk to: an I2C target, a register file on I2C, an SPI target in any of the four
+modes, and the far end of a UART.
+
+```js
+import { i2cRegisters, spiDevice, uartDevice } from 'rp2040-wasm/devices';
+
+const sensor = i2cRegisters(chip, { scl: 5, sda: 4, address: 0x48 });
+sensor.registers[0] = 0x19; // what the program reads from register 0
+
+spiDevice(chip, { sck: 18, mosi: 19, miso: 16, cs: 17, mode: 0, onByte: (b) => b ^ 0xff });
+
+const uart = uartDevice(chip, { tx: 0, rx: 1, baud: 115200, onByte: (b) => console.log(b) });
+uart.write('hello');
+```
+
+They work on the wires, edge by edge, as the real parts do, so they answer the chip's I2C, SPI and UART blocks,
+PIO programs and bit-banged code alike. A device built on `connect` and `at` does the same; the ones in
+`src/devices.mjs` are about 230 lines in all. Each edge a device must answer stops the chip and comes back to
+JavaScript, so this suits sensors, flash commands and serial traffic. For a bus that only carries data out at high
+speed, such as a display's SPI, `tap` hands over whole words instead.
 
 The boot ROM isn't included: `npm run fetch-rom` downloads the official image to `bootrom-b2.bin` (see NOTICE.md).
 In a browser, pass `core` (a URL or the bytes of `dist/rp2040.wasm`) as well as `rom`.
@@ -41,7 +65,8 @@ In a browser, pass `core` (a URL or the bytes of `dist/rp2040.wasm`) as well as 
 | `run(us)`, `runCycles(n)` | Runs the chip on, by its own time or by clk_sys cycles. |
 | `timeUs`, `cycles`, `clockHz` | The chip's clock. |
 | `pins` | `{ out, oe, in, pullUp, pullDown }`: one bitmask each, bit n for GPIO n. |
-| `drive(mask, levels)` | Pins driven from outside. The other pins float or follow their pulls. |
+| `drive(mask, levels)` | Pins the host drives. |
+| `connect(device)`, `at(timeUs, fn)`, `wires` | Devices on the pins: what each drives, its pull-ups, the pins it must answer on, and callbacks at chip times. The wires resolve as they do on a board: a low wins, and a pin nothing drives follows its pulls. |
 | `watch(mask, stop?)`, `onChange` | Reports each change on the watched pins, with its time in µs. A change on a `stop` pin ends the chip's run at that moment, so the host can answer before the chip reads the pin again. |
 | `tap(i, { mode, clock, data, select })` | Reads a serial (SPI-style) or I2S bus off the pins and reports whole words through `onChange`, for devices that only need the data. |
 | `adc(ch, volts)`, `bootsel(pressed)` | Analogue inputs (GP26–29) and the BOOTSEL button. |
@@ -67,6 +92,9 @@ against the interpreter on random Thumb code) and `npm run typecheck`.
 - `tests/datasheet.test.ts`: one check for each bug those tests found, against the datasheet.
 - `tests/firmware.test.ts`: MicroPython boots, answers over USB serial, runs a thread on core 1, blinks a pin
   and reads the ADC.
+- `tests/devices.test.ts`: each device against MicroPython's own drivers: hardware I2C (100 and 400 kHz),
+  SoftI2C, hardware SPI, SoftSPI and a by-the-book bit-banged master in all four modes, and both the UART block
+  and a PIO UART.
 
 Where this core and rp2040js disagree, each rp2040js test is kept as `it.fails`:
 

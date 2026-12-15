@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": { "types": "./src/index.d.mts", "default": "./src/index.mjs" },
+    "./devices": { "types": "./src/devices.d.mts", "default": "./src/devices.mjs" },
     "./jit": { "types": "./src/jit.d.mts", "default": "./src/jit.mjs" },
     "./rp2040.wasm": "./dist/rp2040.wasm"
   },
