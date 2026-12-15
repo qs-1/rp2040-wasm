@@ -32,7 +32,8 @@
     "test:jit": "node tests/rp2040js/sync.mjs && cross-env PICO_JIT=1 vitest run",
     "fuzz": "node scripts/jit-fuzz.mjs dist/rp2040.wasm src/jit.mjs 3000",
     "typecheck": "tsc --noEmit",
-    "bench": "tsx --tsconfig tests/rp2040js/rp2040js/tsconfig.json scripts/bench.mts"
+    "bench": "tsx --tsconfig tests/rp2040js/rp2040js/tsconfig.json scripts/bench.mts",
+    "bench:micropython": "tsx --tsconfig tests/rp2040js/rp2040js/tsconfig.json scripts/bench-micropython.mts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

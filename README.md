@@ -7,8 +7,9 @@ MicroPython and a port of Doom among them.
 - **Fast.** On one CPU-bound loop in SRAM (`npm run bench`, Node 24) it runs about 125 MIPS interpreted and
   800 MIPS with the JIT (`src/jit.mjs`, which compiles hot Thumb blocks to WebAssembly). rp2040js runs the same
   loop at 20 MIPS. A real RP2040 core at 125 MHz runs up to 125 MIPS. Real code gains less from the JIT: MicroPython
-  in a busy Python loop runs at 0.6× real time interpreted and 1.0× with the JIT, counting exactly the same number
-  of loops either way. A program waiting on a timer or an interrupt costs almost nothing: MicroPython idle at
+  in a busy Python loop (`npm run bench:micropython`) runs at about 0.6× real time interpreted and 0.95× with the
+  JIT, counting exactly the same number of loops either way. On rp2040js the same loop runs at 0.15× real time, and
+  does 6 to 10 times fewer loops a second. A program waiting on a timer or an interrupt costs almost nothing: MicroPython idle at
   its prompt runs thousands of times faster than real time.
 - **Timed.** Peripherals run on a scheduler counted in clk_sys cycles: the clock tree, PLLs and dividers, the timer,
   UART, SPI and I2C (controller and target), PWM, ADC, PIO, DMA, USB and the RTC. The SIO's divider and
