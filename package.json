@@ -1,0 +1,28 @@
+{
+  "name": "rp2040-wasm",
+  "version": "0.1.0",
+  "description": "An RP2040 (Raspberry Pi Pico) emulator in WebAssembly: both cores, the peripherals and USB, with a block JIT",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./src/index.d.mts", "default": "./src/index.mjs" },
+    "./jit": { "types": "./src/jit.d.mts", "default": "./src/jit.mjs" },
+    "./rp2040.wasm": "./dist/rp2040.wasm"
+  },
+  "files": ["src", "dist/rp2040.wasm", "NOTICE.md"],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "fetch-rom": "node scripts/fetch-bootrom.mjs",
+    "pretest": "node -e \"require('fs').existsSync('bootrom-b2.bin')||process.exit(1)\" || node scripts/fetch-bootrom.mjs",
+    "test": "node tests/rp2040js/sync.mjs && vitest run",
+    "test:jit": "node tests/rp2040js/sync.mjs && cross-env PICO_JIT=1 vitest run",
+    "fuzz": "node scripts/jit-fuzz.mjs dist/rp2040.wasm src/jit.mjs 3000",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "cross-env": "^10.1.0",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12"
+  }
+}

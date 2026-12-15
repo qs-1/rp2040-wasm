@@ -1,0 +1,102 @@
+/** Where the core is, beside this package: dist/rp2040.wasm. */
+export const wasmUrl: URL;
+
+/** The core, compiled, from bytes, a URL or a fetch response; by default dist/rp2040.wasm. */
+export function compileCore(source?: BufferSource | URL | string | Response | WebAssembly.Module): Promise<WebAssembly.Module>;
+
+/** The flash a UF2 file writes, as blocks of bytes and where each goes; empty if it isn't one for the RP2040. */
+export function uf2Blocks(bytes: Uint8Array): { address: number; data: Uint8Array }[];
+
+export interface Options {
+  /** The 16 KB boot ROM (scripts/fetch-bootrom.mjs). Not needed with a core built with it (build --rom). */
+  rom?: Uint8Array;
+  /** The core: by default dist/rp2040.wasm. */
+  core?: BufferSource | URL | string | Response | WebAssembly.Module;
+  /** Compile hot code to WebAssembly as it runs (default true). Same results, several times faster. */
+  jit?: boolean;
+}
+
+/** A change the chip made, handed to onChange while it runs. Masks have bit n for GPIO n. */
+export type Change =
+  | { kind: 'pins'; timeUs: number; changed: number; out: number; oe: number }
+  | { kind: 'pulls'; timeUs: number; changed: number; out: number; oe: number; pullUp: number; pullDown: number }
+  /** A word a tap took off a bus: serial taps give 8 bits; I2S taps a sample, its first `bits` bits from the top of `value`. */
+  | { kind: 'word'; timeUs: number; tap: number; bits: number; value: number; channel?: number };
+
+export interface Pins {
+  /** What it drives, on the pins where `oe` is set. */
+  out: number;
+  oe: number;
+  /** What it reads. */
+  in: number;
+  pullUp: number;
+  pullDown: number;
+}
+
+export class RP2040 {
+  /** A chip, not yet running: loadUf2 (or reset) starts it. */
+  static create(options?: Options): Promise<RP2040>;
+  constructor(instance: WebAssembly.Instance, options?: Pick<Options, 'rom' | 'jit'>);
+
+  /** The core's own exports (native/chip/host.c), for what this class doesn't cover. */
+  readonly exports: Record<string, (...args: number[]) => number> & { memory: WebAssembly.Memory };
+  readonly instance: WebAssembly.Instance;
+  /** Called with each change on the watched pins and each word a tap takes, in time order, during run(). */
+  onChange: ((change: Change) => void) | null;
+
+  /** The 2 MB flash, as a live view. After changing it while the chip runs, call flashChanged. */
+  readonly flash: Uint8Array;
+  flashChanged(offset?: number, length?: number): void;
+  /** Erases the flash, writes a .uf2 into it and resets; returns the number of blocks written. */
+  loadUf2(bytes: Uint8Array): number;
+  /** Power-on reset: memory cleared, the flash kept. */
+  reset(): void;
+
+  /** Chip time since power-on, µs. */
+  readonly timeUs: number;
+  /** clk_sys cycles since power-on. */
+  readonly cycles: number;
+  /** clk_sys now, Hz. */
+  readonly clockHz: number;
+  /** Runs the chip on by `us` of its own time. */
+  run(us: number): void;
+  /** Runs the chip `cycles` clk_sys cycles on. */
+  runCycles(cycles: number): void;
+
+  readonly pins: Pins;
+  /** Something outside drives the pins in `mask` to `levels`; the rest are left to the chip and its pulls. */
+  drive(mask: number, levels: number): void;
+  /**
+   * Hands changes on the pins in `mask` to onChange. A change on a `stop` pin also ends the chip's stretch at that
+   * moment, so onChange can drive an answer before the chip reads the pin again.
+   */
+  watch(mask: number, stop?: number): void;
+  /** Tap `i` (0-3) reads a bus off the pins and hands each word to onChange. `select` 31: none. */
+  tap(i: number, bus: { mode?: 'serial' | 'i2s' | 'off'; clock?: number; data?: number; select?: number }): void;
+  /** ADC input `channel` (0-3: GP26-29) at `volts`. */
+  adc(channel: number, volts: number): void;
+  /** The BOOTSEL button. */
+  bootsel(pressed: boolean): void;
+
+  /** Plugs the USB cable into a computer that opens the device's serial port (USB CDC). */
+  usb(plugged?: boolean): void;
+  /** Whether the computer has the serial port open. */
+  readonly serialOpen: boolean;
+  /** Types into the serial port: sent as the device takes it, while the chip runs. */
+  serialWrite(data: string | Uint8Array): void;
+  /** What the device has sent on its serial port since the last read. */
+  serialRead(): Uint8Array;
+  /** What UART `i` has transmitted since the last read. */
+  uartRead(i: 0 | 1): Uint8Array;
+
+  /** Core `core`'s register `n`, as GDB numbers them: r0-r12, 13 sp, 14 lr, 15 pc, 16 xPSR, 17 MSP, 18 PSP, 19 PRIMASK, 20 CONTROL. */
+  reg(core: 0 | 1, n: number): number;
+  setReg(core: 0 | 1, n: number, value: number): void;
+  /** Halts core `core`, or lets it go. */
+  halt(core: 0 | 1, on?: boolean): void;
+  /** Runs one instruction on a halted core. */
+  step(core: 0 | 1): void;
+  /** A read through the bus as core `core` makes it (-1: the debugger). Reads of peripherals can have effects. */
+  read(address: number, size?: 1 | 2 | 4, core?: -1 | 0 | 1): number;
+  write(address: number, value: number, size?: 1 | 2 | 4, core?: -1 | 0 | 1): void;
+}

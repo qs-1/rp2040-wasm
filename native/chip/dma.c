@@ -1,0 +1,360 @@
+// DMA: twelve channels sharing one transfer a cycle, each paced by its DREQ, a
+// pacing timer or nothing, with chaining, address rings, byte swapping, the sniffer
+// and two interrupt lines. It runs lazily behind the cores, like the other blocks,
+// caught up whenever it's looked at and at least every DMA_BATCH cycles while busy.
+
+#define DMA_CH 12
+#define DMA_BATCH 256
+
+typedef struct {
+  u32 read, write, count, reload, ctrl;
+  u32 busy;
+} Dch;
+static Dch dch[DMA_CH];
+static u32 dma_intr, dma_inte[2], dma_intf[2];
+static u32 dma_timer[4];
+static double dma_timer_due[4];
+static u32 sniff_ctrl, sniff_data;
+static u64 dma_t;      // cycle of the next transfer
+static u32 dma_rr;     // round robin
+static u32 dma_active; // inside a transfer: don't start another from it
+
+static u32 dma_ints(int line) { return ((dma_intr & dma_inte[line]) | dma_intf[line]) & 0xfff; }
+static u32 dma_irq(int line) { return dma_ints(line) ? 1 : 0; }
+
+static u32 dma_bus_read(u32 a, u32 size) {
+  if (size == 0) return rd8(a);
+  if (size == 1) return rd16(a);
+  return rd32(a);
+}
+static void dma_bus_write(u32 a, u32 v, u32 size) {
+  if (size == 0) wr8(a, v);
+  else if (size == 1) wr16(a, v);
+  else wr32(a, v);
+}
+
+// Whether a channel paced by DREQ `treq` would move a word now.
+static int dma_dreq(u32 treq) {
+  if (treq < 16) return pio_dreq(treq);
+  switch (treq) {
+    case 16: case 18: return (spi[(treq - 16) >> 1].dmacr & 2) && spi[(treq - 16) >> 1].tx_n < 8;
+    case 17: case 19: return (spi[(treq - 17) >> 1].dmacr & 1) && spi[(treq - 17) >> 1].rx_n > 0;
+    case 20: case 22: {
+      Uart *u = &uart[(treq - 20) >> 1];
+      return (u->dmacr & 2) && u->tx_n < uart_depth(u);
+    }
+    case 21: case 23: {
+      Uart *u = &uart[(treq - 21) >> 1];
+      return (u->dmacr & 1) && u->rx_n > 0;
+    }
+    case 32: case 34: {
+      I2c *c = &i2c[(treq - 32) >> 1];
+      return (c->dma_cr & 2) && c->tx_n <= c->dma_tdlr && !c->abrt_hold;
+    }
+    case 33: case 35: {
+      I2c *c = &i2c[(treq - 33) >> 1];
+      return (c->dma_cr & 1) && c->rx_n > c->dma_rdlr;
+    }
+    case 36: return (adc_fcs & 8) && adc_fn > 0;
+    case 37: return xip_stream_ctr > 0;
+    case 0x3f: return 1;
+  }
+  if (treq >= 24 && treq < 32) return pwm[treq - 24].dreq > 0;
+  if (treq >= 0x3b && treq <= 0x3e) return dma_timer_due[treq - 0x3b] <= (double)dma_t;
+  return 0;
+}
+
+// Whether any running channel is paced by `treq` (so a block knows to keep its DREQ moments).
+static int dma_uses(u32 treq) {
+  for (int i = 0; i < DMA_CH; i++)
+    if (dch[i].busy && ((dch[i].ctrl >> 15) & 0x3f) == treq) return 1;
+  return 0;
+}
+
+static void dma_dreq_taken(u32 treq) {
+  if (treq >= 24 && treq < 32 && pwm[treq - 24].dreq) pwm[treq - 24].dreq--;
+  if (treq >= 0x3b && treq <= 0x3e) {
+    u32 tm = dma_timer[treq - 0x3b], x = tm >> 16, y = tm & 0xffff;
+    double every = x ? (double)(y ? y : 65536) / x : 1e18;
+    double *due = &dma_timer_due[treq - 0x3b];
+    if (*due < (double)dma_t - every) *due = (double)dma_t;
+    *due += every;
+  }
+}
+
+static u32 crc_step(u32 crc, u32 v, u32 bytes, u32 calc) {
+  for (u32 k = 0; k < bytes; k++) {
+    u32 b = (v >> (8 * k)) & 0xff;
+    switch (calc) {
+      case 0:  // CRC-32, IEEE 802.3
+        crc ^= b << 24;
+        for (int j = 0; j < 8; j++) crc = crc & 0x80000000u ? (crc << 1) ^ 0x04c11db7u : crc << 1;
+        break;
+      case 1:  // the same, bit-reversed
+        crc ^= b;
+        for (int j = 0; j < 8; j++) crc = crc & 1 ? (crc >> 1) ^ 0xedb88320u : crc >> 1;
+        break;
+      case 2:  // CRC-16-CCITT
+        crc ^= b << 8;
+        for (int j = 0; j < 8; j++) crc = crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1;
+        crc &= 0xffff;
+        break;
+      case 3:  // the same, bit-reversed
+        crc ^= b;
+        for (int j = 0; j < 8; j++) crc = crc & 1 ? (crc >> 1) ^ 0x8408 : crc >> 1;
+        crc &= 0xffff;
+        break;
+    }
+  }
+  return crc;
+}
+
+static void sniff(u32 v, u32 size) {
+  u32 bytes = 1u << size;
+  if (sniff_ctrl & (1u << 9)) {
+    if (bytes == 4) v = __builtin_bswap32(v);
+    else if (bytes == 2) v = (u32)__builtin_bswap16((u16)v);
+  }
+  u32 calc = (sniff_ctrl >> 5) & 15;
+  if (calc <= 3) sniff_data = crc_step(sniff_data, v, bytes, calc);
+  else if (calc == 0xe) sniff_data ^= v;
+  else if (calc == 0xf) sniff_data += v;
+}
+
+static void dma_trigger(int i);
+
+static void dma_finish(int i) {
+  Dch *c = &dch[i];
+  c->busy = 0;
+  if (!(c->ctrl & (1u << 21))) dma_intr |= 1u << i;
+  u32 chain = (c->ctrl >> 11) & 15;
+  if (chain != (u32)i && chain < DMA_CH) dma_trigger((int)chain);
+  update_irqs();
+}
+
+static void dma_catchup(u64 t);
+
+static void dma_trigger(int i) {
+  Dch *c = &dch[i];
+  if (!(c->ctrl & 1)) return;
+  if (!dma_active) {
+    // Triggered from outside (a core): what was already running catches up to now, and this channel's
+    // transfers start after the write that triggered it, not in the stretch DMA is allowed to lag behind.
+    u64 t = access_cycles();
+    dma_catchup(t);
+    if (dma_t <= t) dma_t = t + 1;
+  }
+  c->count = c->reload;
+  c->busy = 1;
+  if (!c->count) {
+    dma_finish(i);
+    return;
+  }
+  u32 treq = (c->ctrl >> 15) & 0x3f;
+  if (treq >= 0x3b && treq <= 0x3e && dma_timer_due[treq - 0x3b] < (double)dma_t) dma_timer_due[treq - 0x3b] = (double)dma_t;
+}
+
+static u32 ring(u32 addr, u32 step, u32 bits) {
+  if (!bits) return addr + step;
+  u32 m = (1u << bits) - 1;
+  return (addr & ~m) | ((addr + step) & m);
+}
+
+static void dma_move(int i) {
+  Dch *c = &dch[i];
+  u32 ctrl = c->ctrl, size = (ctrl >> 2) & 3;
+  if (size == 3) size = 2;
+  u32 step = 1u << size, treq = (ctrl >> 15) & 0x3f;
+  u32 v;
+  // Reading XIP's stream FIFO through its DMA port takes a word off it.
+  v = dma_bus_read(c->read, size);
+  if (size == 2 && (ctrl & (1u << 22))) v = __builtin_bswap32(v);
+  else if (size == 1 && (ctrl & (1u << 22))) v = (u32)__builtin_bswap16((u16)v);
+  if ((sniff_ctrl & 1) && ((sniff_ctrl >> 1) & 15) == (u32)i && (ctrl & (1u << 23))) sniff(v, size);
+  dma_bus_write(c->write, v, size);
+  u32 rbits = (ctrl >> 6) & 15, wring = (ctrl >> 10) & 1;
+  if (ctrl & (1u << 4)) c->read = ring(c->read, step, wring ? 0 : rbits);
+  if (ctrl & (1u << 5)) c->write = ring(c->write, step, wring ? rbits : 0);
+  dma_dreq_taken(treq);
+  if (--c->count == 0) dma_finish(i);
+}
+
+// Moves everything that could have moved by cycle `t`, one transfer a cycle.
+static void dma_catchup(u64 t) {
+  if (dma_active) return;
+  dma_active = 1;
+  Core *saved_cur = cur, *saved_ev = ev_core;
+  u64 saved_when = when;
+  if (cur) ev_core = cur;
+  cur = 0;
+  if (dma_t < t - (t > DMA_BATCH * 4 ? DMA_BATCH * 4 : t)) dma_t = t - (t > DMA_BATCH * 4 ? DMA_BATCH * 4 : t);
+  int any = 0;
+  while (dma_t <= t) {
+    int pick = -1;
+    for (int pass = 0; pass < 2 && pick < 0; pass++)
+      for (int k = 0; k < DMA_CH; k++) {
+        int i = (int)((dma_rr + k) % DMA_CH);
+        Dch *c = &dch[i];
+        if (!c->busy || !(c->ctrl & 1)) continue;
+        if (pass == 0 && !(c->ctrl & 2)) continue;
+        if (!dma_dreq((c->ctrl >> 15) & 0x3f)) continue;
+        pick = i;
+        break;
+      }
+    if (pick < 0) break;
+    dma_rr = (u32)pick + 1;
+    when = dma_t;
+    dma_move(pick);
+    dma_t++;
+    any = 1;
+  }
+  if (dma_t <= t) dma_t = t;
+  // Still busy: come back in a while. A channel waiting on a timer comes back when it's due.
+  u64 next = ~0ull;
+  for (int i = 0; i < DMA_CH; i++) {
+    Dch *c = &dch[i];
+    if (!c->busy || !(c->ctrl & 1)) continue;
+    u32 treq = (c->ctrl >> 15) & 0x3f;
+    u64 at = ~0ull;
+    if (treq >= 0x3b && treq <= 0x3e) {
+      double due = dma_timer_due[treq - 0x3b];
+      at = due > (double)t ? (u64)due + 1 : t + 1;
+      if (at < t + DMA_BATCH && dma_dreq(treq)) at = t + DMA_BATCH;
+    } else if (dma_dreq(treq)) {
+      at = t + DMA_BATCH;
+    }
+    if (at < next) next = at;
+  }
+  ev_set(EV_DMA, next);
+  ev_core = saved_ev;
+  cur = saved_cur;
+  when = saved_when;
+  dma_active = 0;
+  if (any) update_irqs();
+}
+
+static void dma_kick(void) {
+  if (dma_active) return;
+  for (int i = 0; i < DMA_CH; i++)
+    if (dch[i].busy) {
+      dma_catchup(access_cycles());
+      return;
+    }
+}
+
+// A request line changed: only a channel it paces can move because of it.
+static void dma_kick_dreq(u32 a, u32 b) {
+  if (dma_active) return;
+  for (int i = 0; i < DMA_CH; i++) {
+    u32 treq = (dch[i].ctrl >> 15) & 0x3f;
+    if (dch[i].busy && (treq == a || treq == b)) {
+      dma_catchup(access_cycles());
+      return;
+    }
+  }
+}
+
+static void dma_event(u64 t) { dma_catchup(t); }
+
+static void dma_reset(void) {
+  memset(dch, 0, sizeof dch);
+  for (int i = 0; i < DMA_CH; i++) dch[i].ctrl = (u32)i << 11;  // CHAIN_TO itself: no chain
+  dma_intr = dma_inte[0] = dma_inte[1] = dma_intf[0] = dma_intf[1] = 0;
+  memset(dma_timer, 0, sizeof dma_timer);
+  memset(dma_timer_due, 0, sizeof dma_timer_due);
+  sniff_ctrl = sniff_data = 0;
+  dma_rr = 0;
+  ev_set(EV_DMA, ~0ull);
+}
+
+static u32 dma_read(u32 r) {
+  if (!peeking) dma_catchup(access_cycles());
+  if (r < 0x300) {
+    int i = (int)(r >> 6);
+    if (i >= DMA_CH) return 0;
+    Dch *c = &dch[i];
+    u32 ctrl = c->ctrl | (c->busy ? 1u << 24 : 0);
+    switch (r & 0x3c) {
+      case 0x00: case 0x14: case 0x28: case 0x3c: return c->read;
+      case 0x04: case 0x18: case 0x2c: case 0x34: return c->write;
+      case 0x08: case 0x1c: case 0x24: case 0x38: return c->count;
+      case 0x0c: case 0x10: case 0x20: case 0x30: return ctrl;
+    }
+    return 0;
+  }
+  if (r >= 0x800 && r < 0xb00) {
+    int i = (int)((r - 0x800) >> 6);
+    if (i >= DMA_CH) return 0;
+    if ((r & 0x3f) == 0x04) return dch[i].reload;
+    return 0;
+  }
+  switch (r) {
+    case 0x400: return dma_intr;
+    case 0x404: return dma_inte[0];
+    case 0x408: return dma_intf[0];
+    case 0x40c: return dma_ints(0);
+    case 0x414: return dma_inte[1];
+    case 0x418: return dma_intf[1];
+    case 0x41c: return dma_ints(1);
+    case 0x420: case 0x424: case 0x428: case 0x42c: return dma_timer[(r - 0x420) >> 2];
+    case 0x434: return sniff_ctrl;
+    case 0x438: {
+      u32 v = sniff_data;
+      if (sniff_ctrl & (1u << 10)) v = __builtin_bitreverse32(v);
+      if (sniff_ctrl & (1u << 11)) v = ~v;
+      return v;
+    }
+    case 0x444: return 0;
+    case 0x448: return DMA_CH;
+  }
+  return 0;
+}
+
+static void dma_write(u32 r, u32 v) {
+  dma_catchup(access_cycles());
+  if (r < 0x300) {
+    int i = (int)(r >> 6);
+    if (i >= DMA_CH) return;
+    Dch *c = &dch[i];
+    u32 trig = 0;
+    switch (r & 0x3c) {
+      case 0x00: case 0x14: case 0x28: c->read = v; break;
+      case 0x3c: c->read = v; trig = 1; break;
+      case 0x04: case 0x18: case 0x34: c->write = v; break;
+      case 0x2c: c->write = v; trig = 1; break;
+      case 0x08: case 0x24: case 0x38: c->reload = v; break;
+      case 0x1c: c->reload = v; trig = 1; break;
+      case 0x10: case 0x20: case 0x30: c->ctrl = v & 0x00ffffffu; break;
+      case 0x0c:
+        c->ctrl = v & 0x00ffffffu;
+        trig = 1;
+        // Writing 1 to the error bits clears them; there are none to clear.
+        break;
+    }
+    if (!(c->ctrl & 1)) {
+      // Disabled: it pauses where it is.
+    }
+    if (trig && v) dma_trigger(i);  // a null trigger (0) starts nothing
+  } else {
+    switch (r) {
+      case 0x400: case 0x40c: case 0x41c: dma_intr &= ~(wr_v & 0xfff); break;
+      case 0x404: dma_inte[0] = v & 0xfff; break;
+      case 0x408: dma_intf[0] = v & 0xfff; break;
+      case 0x414: dma_inte[1] = v & 0xfff; break;
+      case 0x418: dma_intf[1] = v & 0xfff; break;
+      case 0x420: case 0x424: case 0x428: case 0x42c: dma_timer[(r - 0x420) >> 2] = v; break;
+      case 0x430:
+        for (int i = 0; i < DMA_CH; i++)
+          if ((v >> i) & 1) dma_trigger(i);
+        break;
+      case 0x434: sniff_ctrl = v & 0xfff; break;
+      case 0x438: sniff_data = v; break;
+      case 0x444:
+        for (int i = 0; i < DMA_CH; i++)
+          if ((v >> i) & 1) dch[i].busy = 0;
+        break;
+    }
+  }
+  update_irqs();
+  dma_catchup(access_cycles());
+}

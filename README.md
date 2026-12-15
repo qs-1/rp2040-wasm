@@ -1,0 +1,84 @@
+# rp2040-wasm
+
+An RP2040, the Raspberry Pi Pico's chip, emulated in C and built to WebAssembly. Both Cortex-M0+ cores, all the
+peripherals, the flash, and a USB host that opens a CDC device's serial port. It runs unmodified firmware (.uf2),
+MicroPython and a port of Doom among them.
+
+- **Fast.** On one loop in SRAM (Node 24), it ran 121 MIPS interpreted and 831 MIPS with the JIT (`src/jit.mjs`,
+  which compiles hot Thumb blocks to WebAssembly). rp2040js ran the same loop at 20 MIPS. A real RP2040 core runs
+  about 125 MIPS.
+- **Timed.** Peripherals run on a scheduler counted in clk_sys cycles: the clock tree, PLLs and dividers, the timer,
+  UART, SPI, I2C, PWM, ADC, PIO, DMA, the interpolators and the RTC.
+- **Checked.** rp2040js's CPU, SIO and PIO tests run unchanged against it, and its other peripheral tests run
+  rewritten for it. Where the two disagree the RP2040 datasheet decides (see Tests below).
+
+## Use
+
+```js
+import { readFileSync } from 'node:fs';
+import { RP2040 } from 'rp2040-wasm';
+
+const chip = await RP2040.create({ rom: readFileSync('bootrom-b2.bin') });
+chip.loadUf2(readFileSync('blink.uf2'));
+chip.usb(true); // plugged into a computer that opens its serial port
+chip.run(1_000_000); // a second of chip time
+console.log(new TextDecoder().decode(chip.serialRead()));
+```
+
+`node examples/run-uf2.mjs program.uf2 [seconds]` runs a .uf2 and prints its USB serial and UART0 output.
+Typing goes to the USB serial port.
+
+The boot ROM isn't included: `npm run fetch-rom` downloads the official image to `bootrom-b2.bin` (see NOTICE.md).
+In a browser, pass `core` (a URL or the bytes of `dist/rp2040.wasm`) as well as `rom`.
+
+### API (`src/index.d.mts`)
+
+| | |
+| --- | --- |
+| `RP2040.create({ rom, core?, jit? })` | A chip. `jit` defaults to true. |
+| `loadUf2(bytes)`, `flash`, `flashChanged()` | Writes a .uf2 into the 2 MB flash and resets the chip. `flash` is a live view of the flash. |
+| `reset()` | Power-on reset. |
+| `run(us)`, `runCycles(n)` | Runs the chip on, by its own time or by clk_sys cycles. |
+| `timeUs`, `cycles`, `clockHz` | The chip's clock. |
+| `pins` | `{ out, oe, in, pullUp, pullDown }`: one bitmask each, bit n for GPIO n. |
+| `drive(mask, levels)` | Pins driven from outside. The other pins float or follow their pulls. |
+| `watch(mask, stop?)`, `onChange` | Reports each change on the watched pins, with its time in µs. A change on a `stop` pin ends the chip's run at that moment, so the host can answer before the chip reads the pin again. |
+| `tap(i, { mode, clock, data, select })` | Reads a serial (SPI-style) or I2S bus off the pins and reports whole words through `onChange`, for devices that only need the data. |
+| `adc(ch, volts)`, `bootsel(pressed)` | Analogue inputs (GP26–29) and the BOOTSEL button. |
+| `usb(plugged)`, `serialOpen`, `serialWrite(data)`, `serialRead()` | The USB cable and the CDC serial port. |
+| `uartRead(i)` | What UART0/1 has transmitted. Its TX pin carries the same bytes bit by bit. |
+| `reg`, `setReg`, `halt`, `step`, `read`, `write` | Debug access: registers (numbered as GDB numbers them), single steps, and the bus as either core sees it. |
+| `exports` | The core's own exports (`native/chip/host.c`). |
+
+## Build
+
+`npm run build` compiles `native/rp2040.c` (the chip files in `native/chip/` are included into it) to
+`dist/rp2040.wasm`. It needs Zig's clang: set `ZIG` to a zig executable, or install `pip install ziglang`.
+The build is deterministic. `--rom bootrom-b2.bin` builds the ROM into `dist/rp2040-rom.wasm` instead.
+
+## Tests
+
+`npm test` (`npm run test:jit` runs every single step as a compiled block), `npm run fuzz` (compiled blocks
+against the interpreter on random Thumb code) and `npm run typecheck`.
+
+- `tests/rp2040js/`: rp2040js's tests at v1.4.3, fetched by `sync.mjs`. The instruction, SIO and PIO specs run
+  as written, through `driver.ts`. The core, timer, PWM, DMA, clocks and UART specs are rewritten in
+  `adapted/` to use registers, pins and chip time instead of rp2040js's internals.
+- `tests/datasheet.test.ts`: one check for each bug those tests found, against the datasheet.
+- `tests/firmware.test.ts`: MicroPython boots, answers over USB serial, runs a thread on core 1, blinks a pin
+  and reads the ADC.
+
+Where this core and rp2040js disagree, each rp2040js test is kept as `it.fails`:
+
+| Test | Here | rp2040js |
+| --- | --- | --- |
+| DBG_PADOUT (3 tests) | All 32 bits, as the datasheet lists them. | Only GPIO 0–29. |
+| OUT EXEC on a disabled state machine | The instruction runs on the machine's next clock. | It runs at once. |
+| TXSTALL after PULL | No flag: the test's PULL is non-blocking, because rp2040js's assembler inverts the Block bit, and TXSTALL is set only for a blocking PULL (datasheet 3.4.7). | Flag set. |
+
+Other differences: rp2040js starts clk_sys at 125 MHz, but the chip starts on the ring oscillator. It treats UDF
+as a breakpoint, but ARMv6-M makes it a HardFault. It clears a pending interrupt when the interrupt's line
+drops, but the NVIC keeps it pending. And it runs only core 0.
+
+Known gaps: past 2 MB the flash reads 0, where a real 2 MB chip repeats its contents. PIO's OUT_STICKY isn't
+modelled. An SVC while PRIMASK is set doesn't escalate to HardFault. The USB controller works only as a device.

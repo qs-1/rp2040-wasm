@@ -1,0 +1,1113 @@
+// The serial blocks: two UARTs (PL011), two SPI ports (PL022) and two I2C
+// controllers (DW_apb_i2c). Each is timed bit by bit on its pins. An SPI port whose
+// pins the circuit isn't watching sends each word whole, as one note for the parts
+// on its bus, instead of edge by edge.
+
+// Which pins each function can be on: a UART's TX, RX, CTS and RTS go round in
+// fours, the UARTs alternating every four pins from GP0; SPI's RX, CSn, SCK and TX
+// likewise, alternating every eight; I2C's SDA and SCL in pairs.
+static u32 uart_role[2][4], spi_role[2][4], i2c_role[2][2];
+static void serial_roles(void) {
+  memset(uart_role, 0, sizeof uart_role);
+  memset(spi_role, 0, sizeof spi_role);
+  memset(i2c_role, 0, sizeof i2c_role);
+  for (int p = 0; p < NPINS; p++) {
+    uart_role[((p + 4) >> 3) & 1][p & 3] |= 1u << p;
+    spi_role[(p >> 3) & 1][p & 3] |= 1u << p;
+    i2c_role[(p >> 1) & 1][p & 1] |= 1u << p;
+  }
+}
+// The level on the first pin switched to the function with that role, or `idle` if none is.
+static u32 role_in(u32 mask, int func, u32 idle) {
+  u32 m = mask & sel_mask[func];
+  return m ? (pin_in >> __builtin_ctz(m)) & 1 : idle;
+}
+
+static void uart_tap(int i, u32 byte);
+static u64 at_frac(u64 t0, double step, u32 k) { return t0 + (u64)(step * k + 0.5); }
+
+// ---------------------------------------------------------------- UART
+
+typedef struct {
+  u32 cr, lcr, ibrd, fbrd, ifls, imsc, ris, dmacr, ilpr, rsr;
+  u16 txf[32], rxf[32];
+  u32 tx_h, tx_n, rx_h, rx_n;
+  double bit;  // cycles a bit takes
+  // sending: the frame's bits, start bit first
+  u32 frame, frame_bits, k, line, sending;
+  u64 t0;
+  // receiving
+  u32 receiving, rk, rval, rlast;
+  u64 r0, rt_at;
+} Uart;
+static Uart uart[2];
+
+static u32 uart_depth(Uart *u) { return (u->lcr & 0x10) ? 32 : 1; }
+static u32 uart_wlen(Uart *u) { return 5 + ((u->lcr >> 5) & 3); }
+
+static void uart_clocks(void) {
+  for (int i = 0; i < 2; i++) {
+    Uart *u = &uart[i];
+    double div = u->ibrd + u->fbrd / 64.0;
+    u->bit = (div > 0 && clk_hz[CK_PERI]) ? 16.0 * div * hz_eff() / clk_hz[CK_PERI] : 1e12;
+  }
+}
+
+static u32 uart_rx_level(int i) {
+  Uart *u = &uart[i];
+  if (u->cr & 0x80) return u->line;  // loopback
+  return role_in(uart_role[i][1], F_UART, 1);
+}
+
+static void uart_flags(int i) {
+  Uart *u = &uart[i];
+  static const u32 thr[5] = {4, 8, 16, 24, 28};
+  u32 fifo = u->lcr & 0x10;
+  u32 rx_thr = fifo ? thr[((u->ifls >> 3) & 7) < 5 ? (u->ifls >> 3) & 7 : 2] : 1;
+  u32 tx_thr = fifo ? thr[(u->ifls & 7) < 5 ? u->ifls & 7 : 2] : 0;
+  u32 was = uart_irq(i);
+  u->ris = (u->ris & ~0x30u) | (u->rx_n >= rx_thr ? 0x10 : 0) | (u->tx_n <= tx_thr ? 0x20 : 0);
+  if (uart_irq(i) != was) update_irqs();
+  if (u->dmacr) dma_kick_dreq(20 + 2 * (u32)i, 21 + 2 * (u32)i);
+}
+
+static void uart_schedule(int i) {
+  Uart *u = &uart[i];
+  u64 t = ~0ull;
+  if (u->sending) t = at_frac(u->t0, u->bit, u->k + 1);
+  if (u->receiving) {
+    u64 r = at_frac(u->r0, u->bit, 0) + (u64)(u->bit * (u->rk + 0.5) + 0.5);
+    if (r < t) t = r;
+  }
+  if (u->rx_n && u->rt_at < t) t = u->rt_at;
+  ev_set(EV_UART0 + i, t);
+}
+
+static void uart_start_tx(int i, u64 t) {
+  Uart *u = &uart[i];
+  if (u->sending || !u->tx_n || !(u->cr & 1) || !(u->cr & 0x100)) return;
+  u32 d = u->txf[u->tx_h & 31];
+  u->tx_h++;
+  u->tx_n--;
+  uart_tap(i, d);
+  u32 w = uart_wlen(u), n = 0, f = 0;
+  d &= (1u << w) - 1;
+  f |= d << 1;  // start bit 0, then the data
+  n = 1 + w;
+  if (u->lcr & 2) {
+    u32 par = __builtin_popcount(d) & 1;
+    if (u->lcr & 0x80) par = (u->lcr & 4) ? 0 : 1;  // stick parity
+    else if (!(u->lcr & 4)) par ^= 1;  // odd
+    f |= par << n++;
+  }
+  u32 stops = (u->lcr & 8) ? 2 : 1;
+  for (u32 s = 0; s < stops; s++) f |= 1u << n++;
+  u->frame = f;
+  u->frame_bits = n;
+  u->k = 0;
+  u->t0 = t;
+  u->sending = 1;
+  u->line = 0;
+  pins_refresh();
+  uart_flags(i);
+}
+
+static void uart_rx_push(int i, u32 v) {
+  Uart *u = &uart[i];
+  if (u->rx_n >= uart_depth(u)) {
+    u->rsr |= 8;
+    u->ris |= 1u << 10;  // overrun
+    if (u->rx_n) u->rxf[(u->rx_h + u->rx_n - 1) & 31] |= 0x800;
+    return;
+  }
+  u->rxf[(u->rx_h + u->rx_n++) & 31] = (u16)v;
+  if (v & 0x100) u->ris |= 1u << 7;
+  if (v & 0x200) u->ris |= 1u << 8;
+  if (v & 0x400) u->ris |= 1u << 9;
+}
+
+static void uart_input(int i, u64 t) {
+  Uart *u = &uart[i];
+  u32 lv = uart_rx_level(i);
+  if (!lv && u->rlast && !u->receiving && (u->cr & 1) && (u->cr & 0x200)) {
+    u->receiving = 1;
+    u->rk = 0;
+    u->rval = 0;
+    u->r0 = t;
+    uart_schedule(i);
+  }
+  u->rlast = lv;
+}
+
+static void uart_event(int i, u64 t) {
+  Uart *u = &uart[i];
+  if (u->sending && t >= at_frac(u->t0, u->bit, u->k + 1)) {
+    u->k++;
+    if (u->k < u->frame_bits) {
+      u->line = (u->frame >> u->k) & 1;
+      pins_refresh();
+    } else {
+      u->sending = 0;
+      u->line = 1;
+      pins_refresh();
+      uart_start_tx(i, t);
+      uart_flags(i);
+    }
+    if (u->cr & 0x80) uart_input(i, t);
+  }
+  if (u->receiving && t >= u->r0 + (u64)(u->bit * (u->rk + 0.5) + 0.5)) {
+    u32 lv = uart_rx_level(i), w = uart_wlen(u);
+    u32 par_at = 1 + w, stop_at = par_at + ((u->lcr & 2) ? 1 : 0);
+    if (u->rk == 0) {
+      if (lv) u->receiving = 0;  // a glitch, not a start bit
+    } else if (u->rk <= w) {
+      u->rval |= lv << (u->rk - 1);
+    } else if (u->rk == par_at && (u->lcr & 2)) {
+      u32 par = __builtin_popcount(u->rval) & 1;
+      if (u->lcr & 0x80) par = (u->lcr & 4) ? 0 : 1;
+      else if (!(u->lcr & 4)) par ^= 1;
+      if (par != lv) u->rval |= 0x200;
+    } else if (u->rk == stop_at) {
+      if (!lv) u->rval |= (u->rval & 0xff) ? 0x100 : 0x500;  // framing error, or a break
+      uart_rx_push(i, u->rval);
+      u->receiving = 0;
+      u->rt_at = t + (u64)(u->bit * 32);
+      uart_flags(i);
+    }
+    u->rk++;
+  }
+  if (u->rx_n && t >= u->rt_at && !u->receiving) {
+    u->ris |= 1u << 6;  // receive timeout
+    u->rt_at = ~0ull;
+    update_irqs();
+  }
+  uart_schedule(i);
+}
+
+static u32 uart_irq(int n) { return uart[n].ris & uart[n].imsc & 0x7ff; }
+
+static void uart_drive(u32 *out, u32 *oe) {
+  for (int i = 0; i < 2; i++) {
+    Uart *u = &uart[i];
+    u32 tx = (u->lcr & 1) ? 0 : u->line;  // BRK holds it low
+    if (tx) *out |= uart_role[i][0];
+    if (!(u->cr & 0x800)) *out |= uart_role[i][3];  // RTS is active low
+    *oe |= uart_role[i][0] | uart_role[i][3];
+  }
+}
+
+static void uart_reset(int i) {
+  Uart *u = &uart[i];
+  memset(u, 0, sizeof *u);
+  u->cr = 0x300;
+  u->ifls = 0x12;
+  u->line = 1;
+  u->rlast = 1;
+  u->rt_at = ~0ull;
+  uart_clocks();
+  ev_set(EV_UART0 + i, ~0ull);
+  pins_refresh();
+}
+
+static u32 uart_read(int n, u32 r) {
+  Uart *u = &uart[n];
+  switch (r) {
+    case 0x00: {
+      if (!u->rx_n) return 0;
+      u32 v = u->rxf[u->rx_h & 31];
+      if (peeking) return v;
+      u->rx_h++;
+      u->rx_n--;
+      u->ris &= ~(1u << 6);
+      u->rt_at = access_cycles() + (u64)(u->bit * 32);
+      uart_flags(n);
+      uart_schedule(n);
+      return v;
+    }
+    case 0x04: return u->rsr;
+    case 0x18: {
+      u32 fr = 0;
+      if (!u->tx_n) fr |= 0x80;
+      if (u->rx_n >= uart_depth(u)) fr |= 0x40;
+      if (u->tx_n >= uart_depth(u)) fr |= 0x20;
+      if (!u->rx_n) fr |= 0x10;
+      if (u->sending || u->tx_n) fr |= 0x08;
+      if (!role_in(uart_role[n][2], F_UART, 0)) fr |= 0x01;  // CTS asserted (low)
+      return fr;
+    }
+    case 0x20: return u->ilpr;
+    case 0x24: return u->ibrd;
+    case 0x28: return u->fbrd;
+    case 0x2c: return u->lcr;
+    case 0x30: return u->cr;
+    case 0x34: return u->ifls;
+    case 0x38: return u->imsc;
+    case 0x3c: return u->ris;
+    case 0x40: return uart_irq(n);
+    case 0x48: return u->dmacr;
+    case 0xfe0: return 0x11;
+    case 0xfe4: return 0x10;
+    case 0xfe8: return 0x34;
+    case 0xfec: return 0x00;
+    case 0xff0: return 0x0d;
+    case 0xff4: return 0xf0;
+    case 0xff8: return 0x05;
+    case 0xffc: return 0xb1;
+  }
+  return 0;
+}
+
+static void uart_write(int n, u32 r, u32 v) {
+  Uart *u = &uart[n];
+  u64 t = access_cycles();
+  switch (r) {
+    case 0x00:
+      if (u->tx_n < uart_depth(u)) u->txf[(u->tx_h + u->tx_n++) & 31] = (u16)(v & 0xff);
+      uart_start_tx(n, t);
+      uart_flags(n);
+      break;
+    case 0x04: u->rsr = 0; break;
+    case 0x20: u->ilpr = v & 0xff; break;
+    case 0x24: u->ibrd = v & 0xffff; uart_clocks(); break;
+    case 0x28: u->fbrd = v & 0x3f; uart_clocks(); break;
+    case 0x2c:
+      u->lcr = v & 0xff;
+      pins_refresh();
+      uart_flags(n);
+      break;
+    case 0x30:
+      u->cr = v & 0xff87;
+      if (u->cr & 0x200) u->rlast = uart_rx_level(n);
+      pins_refresh();
+      uart_start_tx(n, t);
+      break;
+    case 0x34: u->ifls = v & 0x3f; uart_flags(n); break;
+    case 0x38: u->imsc = v & 0x7ff; update_irqs(); break;
+    case 0x44: u->ris &= ~(wr_v & 0x7ff); update_irqs(); break;
+    case 0x48: u->dmacr = v & 7; dma_kick(); break;
+  }
+  uart_schedule(n);
+}
+
+// ---------------------------------------------------------------- SPI
+
+typedef struct {
+  u32 cr0, cr1, cpsr, imsc, ris, dmacr;
+  u16 txf[8], rxf[8];
+  u32 tx_h, tx_n, rx_h, rx_n;
+  // a word on its way: j counts half clock periods from t0
+  u32 busy, word, in, n, j, whole;
+  double half;
+  u64 t0;
+  u32 sck, tx, cs;
+  // as a slave: the clock and select as last seen, and the bits so far
+  u32 s_sck, s_cs, s_k, s_in, s_out;
+} Spi;
+static Spi spi[2];
+
+static u32 spi_master(Spi *s) { return !(s->cr1 & 4); }
+static u32 spi_bits(Spi *s) { return (s->cr0 & 15) + 1; }
+static u32 spi_spo(Spi *s) { return (s->cr0 >> 6) & 1; }
+static u32 spi_sph(Spi *s) { return (s->cr0 >> 7) & 1; }
+
+static void spi_flags(int i) {
+  Spi *s = &spi[i];
+  u32 was = spi_irq(i);
+  s->ris = (s->ris & 3) | (s->rx_n >= 4 ? 4 : 0) | (s->tx_n <= 4 ? 8 : 0);
+  if (s->rx_n && !s->busy && !s->tx_n) s->ris |= 2;  // receive timeout, near enough
+  // The rest of the interrupt lines see to themselves.
+  if (spi_irq(i) != was) update_irqs();
+  // Its DMA requests only reach the DMA when they're on.
+  if (s->dmacr) dma_kick_dreq(16 + 2 * (u32)i, 17 + 2 * (u32)i);
+}
+
+static void spi_rx_push(int i, u32 v) {
+  Spi *s = &spi[i];
+  if (s->rx_n >= 8) {
+    s->ris |= 1;  // overrun
+    return;
+  }
+  s->rxf[(s->rx_h + s->rx_n++) & 7] = (u16)v;
+}
+
+static u32 spi_miso(int i) {
+  Spi *s = &spi[i];
+  if (s->cr1 & 1) return s->tx;  // loopback
+  return role_in(spi_role[i][0], F_SPI, 0);
+}
+
+// Whether any pin of the port is one the circuit sees; if none is, words go whole.
+static u32 spi_watched(int i) {
+  u32 pins = (spi_role[i][1] | spi_role[i][2] | spi_role[i][3]) & sel_mask[F_SPI];
+  return pins & seen_mask;
+}
+
+// The tap on the port's clock and data out, if a part reads the bus whole, or -1.
+static int spi_tap(int i) {
+  u32 sck = spi_role[i][2] & sel_mask[F_SPI], tx = spi_role[i][3] & sel_mask[F_SPI];
+  if (!sck || !tx) return -1;
+  return tap_on(__builtin_ctz(sck), __builtin_ctz(tx));
+}
+
+static void spi_start(int i, u64 t) {
+  Spi *s = &spi[i];
+  if (s->busy || !s->tx_n || !(s->cr1 & 2) || !spi_master(s)) return;
+  s->word = s->txf[s->tx_h & 7];
+  s->tx_h++;
+  s->tx_n--;
+  s->n = spi_bits(s);
+  s->in = 0;
+  s->j = 0;
+  s->t0 = t;
+  s->busy = 1;
+  u32 cpsr = s->cpsr & 0xfe;
+  if (!cpsr) cpsr = 2;
+  double peri_per_bit = (double)cpsr * (((s->cr0 >> 8) & 0xff) + 1);
+  s->half = peri_per_bit * hz_eff() / (clk_hz[CK_PERI] ? clk_hz[CK_PERI] : hz_eff()) / 2;
+  s->whole = !spi_watched(i);
+  s->cs = 0;
+  if (s->whole) ev_set(EV_SPI0 + i, at_frac(t, s->half, 2 * s->n));
+  else {
+    if (!spi_sph(s)) s->tx = (s->word >> (s->n - 1)) & 1;
+    s->sck = spi_spo(s);
+    ev_set(EV_SPI0 + i, at_frac(t, s->half, 1));
+  }
+  pins_refresh();
+  if (s->whole) {
+    // Mode 0 or 3 shifts on the rising edge, as the tap reads it; a word goes to the
+    // part only while its select is low.
+    int k = spi_tap(i);
+    if (k >= 0 && spi_spo(s) == spi_sph(s) && !(taps[k].sel < NPINS && pin_level(taps[k].sel))) {
+      u32 n = s->n;
+      for (u32 b = n; b >= 8; b -= 8) rec_push(t, 0, pin_out, pin_oe, 1, (u32)k | 8u << 8, (s->word >> (b - 8)) & 0xff);
+    }
+  }
+  spi_flags(i);
+}
+
+static void spi_done(int i, u64 t) {
+  Spi *s = &spi[i];
+  spi_rx_push(i, s->in);
+  s->busy = 0;
+  s->sck = spi_spo(s);
+  // With SPH 0 the select goes high between words; with SPH 1 it stays low while words follow.
+  if (!s->tx_n || !spi_sph(s)) s->cs = 1;
+  pins_refresh();
+  ev_set(EV_SPI0 + i, ~0ull);
+  if (s->tx_n) {
+    if (spi_sph(s)) spi_start(i, t);
+    else ev_set(EV_SPI0 + i, at_frac(t, s->half, 2));  // a clock's gap with the select high
+  }
+  spi_flags(i);
+}
+
+static void spi_event(int i, u64 t) {
+  Spi *s = &spi[i];
+  if (!s->busy) {
+    spi_start(i, t);
+    return;
+  }
+  if (s->whole) {
+    u32 b = spi_miso(i);
+    s->in = b ? (1u << s->n) - 1 : 0;
+    s->tx = s->word & 1;
+    spi_done(i, t);
+    return;
+  }
+  s->j++;
+  u32 n = s->n, j = s->j, spo = spi_spo(s), sph = spi_sph(s);
+  u32 bit = (j - 1) / 2;  // which bit, from the top
+  if (j & 1) {
+    s->sck = !spo;  // leading edge
+    if (!sph) s->in = (s->in << 1) | spi_miso(i);
+    else s->tx = (s->word >> (n - 1 - bit)) & 1;
+  } else {
+    s->sck = spo;  // trailing edge
+    if (sph) s->in = (s->in << 1) | spi_miso(i);
+    else if (bit + 1 < n) s->tx = (s->word >> (n - 2 - bit)) & 1;
+  }
+  pins_refresh();
+  if (j >= 2 * n) spi_done(i, t);
+  else ev_set(EV_SPI0 + i, at_frac(s->t0, s->half, j + 1));
+}
+
+// As a slave, the clock and select come from outside.
+static void spi_input(int i, u64 t) {
+  (void)t;
+  Spi *s = &spi[i];
+  if (spi_master(s) || !(s->cr1 & 2)) return;
+  u32 cs = role_in(spi_role[i][1], F_SPI, 1), sck = role_in(spi_role[i][2], F_SPI, spi_spo(s));
+  u32 n = spi_bits(s), spo = spi_spo(s), sph = spi_sph(s);
+  if (cs != s->s_cs) {
+    s->s_cs = cs;
+    if (!cs) {
+      s->s_k = 0;
+      s->s_in = 0;
+      s->s_out = s->tx_n ? s->txf[s->tx_h & 7] : 0;
+      if (s->tx_n) {
+        s->tx_h++;
+        s->tx_n--;
+      }
+      if (!sph) s->tx = (s->s_out >> (n - 1)) & 1;
+    }
+    pins_refresh();
+    spi_flags(i);
+  }
+  if (sck != s->s_sck) {
+    s->s_sck = sck;
+    if (cs) return;
+    int leading = sck != spo;
+    if (leading == !sph) {
+      s->s_in = (s->s_in << 1) | role_in(spi_role[i][3], F_SPI, 0);
+      if (++s->s_k == n) {
+        spi_rx_push(i, s->s_in);
+        s->s_k = 0;
+        s->s_in = 0;
+        s->s_out = s->tx_n ? s->txf[s->tx_h & 7] : 0;
+        if (s->tx_n) {
+          s->tx_h++;
+          s->tx_n--;
+        }
+        spi_flags(i);
+      }
+    } else {
+      if (s->s_k < n) s->tx = (s->s_out >> (n - 1 - s->s_k)) & 1;
+      pins_refresh();
+    }
+  }
+}
+
+static u32 spi_irq(int n) { return spi[n].ris & spi[n].imsc & 15; }
+
+static void spi_drive(u32 *out, u32 *oe) {
+  for (int i = 0; i < 2; i++) {
+    Spi *s = &spi[i];
+    if (spi_master(s)) {
+      u32 sck = s->busy ? s->sck : spi_spo(s);
+      if (sck) *out |= spi_role[i][2];
+      if (s->tx) *out |= spi_role[i][3];
+      if (s->cs) *out |= spi_role[i][1];
+      *oe |= spi_role[i][1] | spi_role[i][2] | spi_role[i][3];
+    } else {
+      // A slave drives its TX only while selected, and not if told not to (SOD).
+      if (s->tx) *out |= spi_role[i][3];
+      if ((s->cr1 & 2) && !s->s_cs && !(s->cr1 & 8)) *oe |= spi_role[i][3];
+    }
+  }
+}
+
+static void spi_reset(int i) {
+  Spi *s = &spi[i];
+  memset(s, 0, sizeof *s);
+  s->cs = 1;
+  s->s_cs = 1;
+  ev_set(EV_SPI0 + i, ~0ull);
+  pins_refresh();
+}
+
+static u32 spi_read(int n, u32 r) {
+  Spi *s = &spi[n];
+  switch (r) {
+    case 0x00: return s->cr0;
+    case 0x04: return s->cr1;
+    case 0x08: {
+      if (!s->rx_n) return 0;
+      u32 v = s->rxf[s->rx_h & 7];
+      if (peeking) return v;
+      s->rx_h++;
+      s->rx_n--;
+      spi_flags(n);
+      return v;
+    }
+    case 0x0c:
+      return (s->tx_n ? 0 : 1) | (s->tx_n < 8 ? 2 : 0) | (s->rx_n ? 4 : 0) | (s->rx_n >= 8 ? 8 : 0) |
+             (s->busy || s->tx_n ? 16 : 0);
+    case 0x10: return s->cpsr;
+    case 0x14: return s->imsc;
+    case 0x18: return s->ris;
+    case 0x1c: return spi_irq(n);
+    case 0x24: return s->dmacr;
+    case 0xfe0: return 0x22;
+    case 0xfe4: return 0x10;
+    case 0xfe8: return 0x34;
+    case 0xfec: return 0x00;
+    case 0xff0: return 0x0d;
+    case 0xff4: return 0xf0;
+    case 0xff8: return 0x05;
+    case 0xffc: return 0xb1;
+  }
+  return 0;
+}
+
+static void spi_write(int n, u32 r, u32 v) {
+  Spi *s = &spi[n];
+  u64 t = access_cycles();
+  switch (r) {
+    case 0x00:
+      s->cr0 = v & 0xffff;
+      if (!s->busy) s->sck = spi_spo(s);
+      pins_refresh();
+      break;
+    case 0x04:
+      s->cr1 = v & 15;
+      pins_refresh();
+      spi_start(n, t);
+      break;
+    case 0x08:
+      if (s->tx_n < 8) s->txf[(s->tx_h + s->tx_n++) & 7] = (u16)v;
+      spi_start(n, t);
+      spi_flags(n);
+      break;
+    case 0x10: s->cpsr = v & 0xff; break;
+    case 0x14: s->imsc = v & 15; update_irqs(); break;
+    case 0x20: s->ris &= ~(wr_v & 3); update_irqs(); break;
+    case 0x24: s->dmacr = v & 3; dma_kick(); break;
+  }
+}
+
+// ---------------------------------------------------------------- I2C
+
+enum {
+  M_IDLE, M_START_A, M_START_B, M_BIT_SET, M_BIT_RISE, M_BIT_FALL, M_STOP_A, M_STOP_B, M_STOP_C,
+  M_RESTART_A, M_RESTART_B, M_RESTART_C, M_RESTART_D, M_HOLD, M_ACK_WAIT
+};
+
+typedef struct {
+  u32 con, tar, sar, ss_h, ss_l, fs_h, fs_l, mask, raw, rx_tl, tx_tl, enable, sda_hold, abrt, dma_cr, dma_tdlr,
+      dma_rdlr, sda_setup, ack_gc, spklen;
+  u16 txf[16];
+  u8 rxf[16];
+  u32 tx_h, tx_n, rx_h, rx_n;
+  u32 abrt_hold;  // after an abort the TX FIFO stays flushed until TX_ABRT is cleared
+  // master
+  u32 st, byte, bit, reading, cmd, dir, active, ack, waiting_scl, busy_byte;
+  u32 scl, sda;  // what it drives: 1 lets the line go
+  // slave
+  u32 s_scl, s_sda, s_st, s_bits, s_byte, s_read, s_hold, s_out, s_rose;
+} I2c;
+static I2c i2c[2];
+
+static u32 i2c_hcnt(I2c *c) { return ((c->con >> 1) & 3) == 1 ? c->ss_h : c->fs_h; }
+static u32 i2c_lcnt(I2c *c) { return ((c->con >> 1) & 3) == 1 ? c->ss_l : c->fs_l; }
+static u32 i2c_scl_in(int i) { return role_in(i2c_role[i][1], F_I2C, 1); }
+static u32 i2c_sda_in(int i) { return role_in(i2c_role[i][0], F_I2C, 1); }
+
+static void i2c_flags(int i) {
+  I2c *c = &i2c[i];
+  c->raw &= ~0x14u;
+  // With TX_EMPTY_CTRL, empty also means the last byte has finished going out.
+  if (c->tx_n <= c->tx_tl && (!(c->con & 0x100) || !c->busy_byte)) c->raw |= 0x10;
+  if (c->rx_n > c->rx_tl) c->raw |= 0x04;
+  update_irqs();
+  dma_kick();
+}
+
+static void i2c_drive_lines(int i, u32 scl, u32 sda) {
+  I2c *c = &i2c[i];
+  if (c->scl == scl && c->sda == sda) return;
+  c->scl = scl;
+  c->sda = sda;
+  pins_refresh();
+}
+
+static void i2c_at(int i, u64 t) { ev_set(EV_I2C0 + i, t); }
+
+static void i2c_abort(int i, u32 why) {
+  I2c *c = &i2c[i];
+  c->abrt = why | (c->tx_n << 23);
+  c->tx_n = 0;
+  c->abrt_hold = 1;
+  c->busy_byte = 0;
+  c->raw |= 1u << 6;  // TX_ABRT
+}
+
+// The next command, if any; restart is whether it needs a repeated start first.
+static int i2c_next_cmd(I2c *c, u32 *cmd) {
+  if (!c->tx_n) return 0;
+  *cmd = c->txf[c->tx_h & 15];
+  c->tx_h++;
+  c->tx_n--;
+  return 1;
+}
+
+static void i2c_begin_byte(int i, u64 t, u32 byte, u32 reading) {
+  I2c *c = &i2c[i];
+  c->byte = byte;
+  c->reading = reading;
+  c->bit = 0;
+  c->st = M_BIT_SET;
+  i2c_at(i, t + (c->sda_hold & 0xffff));
+}
+
+// After a byte's ninth clock: what comes next.
+static void i2c_after_byte(int i, u64 t) {
+  I2c *c = &i2c[i];
+  u32 cmd;
+  c->busy_byte = 0;
+  if (c->cmd & 0x200) {  // STOP was asked for with this command
+    c->st = M_STOP_A;
+    i2c_at(i, t + (c->sda_hold & 0xffff));
+    return;
+  }
+  if (!c->tx_n) {
+    c->st = M_HOLD;  // hold the clock low until there's more to do
+    i2c_flags(i);
+    return;
+  }
+  u32 peek = c->txf[c->tx_h & 15];
+  u32 read = (peek >> 8) & 1;
+  if ((peek & 0x400) || read != c->dir) {
+    c->st = M_RESTART_A;
+    i2c_at(i, t + (c->sda_hold & 0xffff));
+    return;
+  }
+  i2c_next_cmd(c, &cmd);
+  c->cmd = cmd;
+  c->busy_byte = 1;
+  i2c_flags(i);
+  i2c_begin_byte(i, t, read ? 0 : cmd & 0xff, read);
+}
+
+static void i2c_send_address(int i, u64 t) {
+  I2c *c = &i2c[i];
+  u32 cmd;
+  i2c_next_cmd(c, &cmd);
+  c->cmd = cmd;
+  c->dir = (cmd >> 8) & 1;
+  c->busy_byte = 1;
+  i2c_flags(i);
+  // The address byte, then the command's own byte.
+  c->st = M_BIT_SET;
+  c->byte = ((c->tar & 0x7f) << 1) | c->dir;
+  c->reading = 0;
+  c->bit = 0;
+  c->ack = 2;  // 2: this is the address
+  i2c_at(i, t + (c->sda_hold & 0xffff));
+}
+
+static void i2c_master_try(int i, u64 t) {
+  I2c *c = &i2c[i];
+  if (!(c->enable & 1) || !(c->con & 1) || c->abrt_hold) return;
+  if (c->st == M_IDLE && c->tx_n) {
+    c->active = 1;
+    c->raw |= 1u << 8;  // ACTIVITY
+    c->st = M_START_A;
+    i2c_at(i, t);
+  } else if (c->st == M_HOLD && c->tx_n) {
+    i2c_after_byte(i, t);
+  }
+}
+
+static void i2c_event(int i, u64 t) {
+  I2c *c = &i2c[i];
+  u32 h = i2c_hcnt(c), l = i2c_lcnt(c), hold = c->sda_hold & 0xffff;
+  if (!h) h = 1;
+  if (!l) l = 1;
+  switch (c->st) {
+    case M_START_A:
+      i2c_drive_lines(i, 1, 0);
+      c->raw |= 1u << 10;  // START_DET
+      c->st = M_START_B;
+      i2c_at(i, t + h);
+      break;
+    case M_START_B:
+      i2c_drive_lines(i, 0, 0);
+      i2c_send_address(i, t);
+      break;
+    case M_BIT_SET: {
+      u32 v;
+      if (c->bit < 8) v = c->reading ? 1 : (c->byte >> (7 - c->bit)) & 1;
+      else v = c->reading ? c->ack : 1;  // our ACK when reading, else let the slave answer
+      i2c_drive_lines(i, 0, v);
+      c->st = M_BIT_RISE;
+      i2c_at(i, t + (l > hold ? l - hold : 1));
+      break;
+    }
+    case M_BIT_RISE:
+      i2c_drive_lines(i, 1, c->sda);
+      if (!i2c_scl_in(i)) {
+        c->waiting_scl = 1;  // the slave is holding the clock low
+        break;
+      }
+      c->st = M_BIT_FALL;
+      i2c_at(i, t + h);
+      break;
+    case M_BIT_FALL: {
+      u32 seen = i2c_sda_in(i);
+      if (c->bit < 8 && c->reading) c->byte = (c->byte << 1) | seen;
+      u32 nack = c->bit == 8 && !c->reading && seen;
+      i2c_drive_lines(i, 0, c->sda);
+      if (c->bit < 8) {
+        c->bit++;
+        c->st = M_BIT_SET;
+        if (c->bit == 8 && c->reading) {
+          // Before our ACK: NACK the last byte before a stop or a restart.
+          u32 rx = c->byte & 0xff;
+          if (c->rx_n < 16) c->rxf[(c->rx_h + c->rx_n++) & 15] = (u8)rx;
+          else c->raw |= 2;  // RX_OVER
+          u32 last = (c->cmd & 0x200) || (c->tx_n && ((c->txf[c->tx_h & 15] & 0x400) || !((c->txf[c->tx_h & 15] >> 8) & 1)));
+          if (!(c->cmd & 0x200) && !c->tx_n) {
+            c->st = M_ACK_WAIT;  // decided once the next command comes
+            i2c_flags(i);
+            break;
+          }
+          c->ack = last ? 1 : 0;
+          i2c_flags(i);
+        }
+        i2c_at(i, t + hold);
+        break;
+      }
+      // The ninth clock is over.
+      if (nack) {
+        i2c_abort(i, c->ack == 2 ? 1 : 8);  // address or data not acknowledged
+        c->cmd |= 0x200;
+        c->st = M_STOP_A;
+        i2c_at(i, t + hold);
+        i2c_flags(i);
+        break;
+      }
+      if (c->ack == 2) {
+        // The address went through: now the command that came with it.
+        c->ack = 0;
+        if (c->dir) i2c_begin_byte(i, t, 0, 1);
+        else i2c_begin_byte(i, t, c->cmd & 0xff, 0);
+        break;
+      }
+      i2c_after_byte(i, t);
+      break;
+    }
+    case M_STOP_A:
+      i2c_drive_lines(i, 0, 0);
+      c->st = M_STOP_B;
+      i2c_at(i, t + l);
+      break;
+    case M_STOP_B:
+      i2c_drive_lines(i, 1, 0);
+      if (!i2c_scl_in(i)) {
+        c->waiting_scl = 1;
+        break;
+      }
+      c->st = M_STOP_C;
+      i2c_at(i, t + h);
+      break;
+    case M_STOP_C:
+      i2c_drive_lines(i, 1, 1);
+      c->raw |= 1u << 9;  // STOP_DET
+      c->active = 0;
+      c->st = M_IDLE;
+      i2c_flags(i);
+      i2c_master_try(i, t + l);
+      break;
+    case M_RESTART_A:
+      i2c_drive_lines(i, 0, 1);
+      c->st = M_RESTART_B;
+      i2c_at(i, t + l);
+      break;
+    case M_RESTART_B:
+      i2c_drive_lines(i, 1, 1);
+      if (!i2c_scl_in(i)) {
+        c->waiting_scl = 1;
+        break;
+      }
+      c->st = M_RESTART_C;
+      i2c_at(i, t + h);
+      break;
+    case M_RESTART_C:
+      i2c_drive_lines(i, 1, 0);
+      c->raw |= 1u << 12;  // RESTART_DET
+      c->st = M_RESTART_D;
+      i2c_at(i, t + h);
+      break;
+    case M_RESTART_D:
+      i2c_drive_lines(i, 0, 0);
+      i2c_send_address(i, t);
+      break;
+  }
+}
+
+// Slave: follow the lines as another master drives them.
+enum { S_IDLE, S_ADDR, S_WRITE, S_READ, S_SKIP };
+static void i2c_slave_input(int i, u64 t) {
+  I2c *c = &i2c[i];
+  u32 scl = i2c_scl_in(i), sda = i2c_sda_in(i);
+  u32 was_scl = c->s_scl, was_sda = c->s_sda;
+  c->s_scl = scl;
+  c->s_sda = sda;
+  if (!(c->enable & 1) || (c->con & 0x40)) return;  // disabled, or slave mode off
+  if (scl && was_scl && sda != was_sda && c->st == M_IDLE) {
+    if (!sda) {  // START or repeated START
+      if (c->s_st != S_IDLE) c->raw |= 1u << 12;
+      c->raw |= 1u << 10;
+      c->s_st = S_ADDR;
+      c->s_bits = 0;
+      c->s_byte = 0;
+      c->s_rose = 0;
+    } else {  // STOP
+      if (c->s_st != S_IDLE && c->s_st != S_SKIP) c->raw |= 1u << 9;
+      c->s_st = S_IDLE;
+      if (c->s_read) c->raw |= 1u << 7;  // RX_DONE
+      c->s_read = 0;
+      i2c_drive_lines(i, 1, 1);
+    }
+    i2c_flags(i);
+    return;
+  }
+  if (c->s_st == S_IDLE || c->s_st == S_SKIP) return;
+  if (scl && !was_scl) {
+    c->s_rose = 1;
+    // Rising clock: read the bit.
+    if (c->s_bits < 8) {
+      if (c->s_st != S_READ) c->s_byte = (c->s_byte << 1) | sda;
+    } else if (c->s_st == S_READ && sda) {
+      c->s_st = S_SKIP;  // the master NACKed: it's done reading
+    }
+  } else if (!scl && was_scl && c->s_rose) {
+    // Falling clock (after a bit, not the start's): the next bit, or the ACK.
+    c->s_rose = 0;
+    c->s_bits++;
+    if (c->s_bits == 8) {
+      if (c->s_st == S_ADDR) {
+        u32 addr = c->s_byte >> 1, rd = c->s_byte & 1;
+        if (addr != (c->sar & 0x7f)) {
+          c->s_st = S_SKIP;
+          return;
+        }
+        c->s_st = rd ? S_READ : S_WRITE;
+        c->s_read = rd;
+        i2c_drive_lines(i, 1, 0);  // ACK
+      } else if (c->s_st == S_WRITE) {
+        if (c->rx_n < 16) c->rxf[(c->rx_h + c->rx_n++) & 15] = (u8)c->s_byte;
+        else c->raw |= 2;
+        i2c_drive_lines(i, 1, 0);
+        i2c_flags(i);
+      } else {
+        i2c_drive_lines(i, 1, 1);  // let the master ACK
+      }
+    } else if (c->s_bits == 9) {
+      c->s_bits = 0;
+      c->s_byte = 0;
+      if (c->s_st == S_READ) {
+        if (!c->tx_n) {
+          c->raw |= 1u << 5;  // RD_REQ: hold the clock till there's a byte
+          c->s_hold = 1;
+          i2c_drive_lines(i, 0, 1);
+          i2c_flags(i);
+          return;
+        }
+        u32 cmd;
+        i2c_next_cmd(c, &cmd);
+        c->s_out = cmd & 0xff;
+        i2c_drive_lines(i, 1, (c->s_out >> 7) & 1);
+        i2c_flags(i);
+      } else {
+        i2c_drive_lines(i, 1, 1);
+      }
+    } else if (c->s_st == S_READ) {
+      i2c_drive_lines(i, 1, (c->s_out >> (7 - c->s_bits)) & 1);
+    }
+  }
+  (void)t;
+}
+
+static void i2c_slave_feed(int i) {
+  I2c *c = &i2c[i];
+  if (!c->s_hold || !c->tx_n) return;
+  u32 cmd;
+  i2c_next_cmd(c, &cmd);
+  c->s_out = cmd & 0xff;
+  c->s_hold = 0;
+  i2c_drive_lines(i, 1, (c->s_out >> 7) & 1);
+  i2c_flags(i);
+}
+
+static void i2c_input(int i, u64 t) {
+  I2c *c = &i2c[i];
+  if (c->waiting_scl && i2c_scl_in(i)) {
+    c->waiting_scl = 0;
+    i2c_event(i, t);
+  }
+  if (!(c->con & 1) || c->st == M_IDLE) i2c_slave_input(i, t);
+}
+
+static u32 i2c_irq(int n) { return i2c[n].raw & i2c[n].mask & 0x1fff; }
+
+static void i2c_drive(u32 *out, u32 *oe) {
+  (void)out;
+  for (int i = 0; i < 2; i++) {
+    // Open drain: it only ever pulls low.
+    if (!i2c[i].sda) *oe |= i2c_role[i][0];
+    if (!i2c[i].scl) *oe |= i2c_role[i][1];
+  }
+}
+
+static void i2c_reset(int i) {
+  I2c *c = &i2c[i];
+  memset(c, 0, sizeof *c);
+  c->con = 0x65;
+  c->tar = 0x55;
+  c->sar = 0x55;
+  c->ss_h = 0x28;
+  c->ss_l = 0x2f;
+  c->fs_h = 0x06;
+  c->fs_l = 0x0d;
+  c->mask = 0x8ff;
+  c->sda_hold = 1;
+  c->sda_setup = 0x64;
+  c->ack_gc = 1;
+  c->spklen = 7;
+  c->scl = c->sda = 1;
+  c->s_scl = c->s_sda = 1;
+  ev_set(EV_I2C0 + i, ~0ull);
+  pins_refresh();
+}
+
+static u32 i2c_status(I2c *c) {
+  return (c->active || c->s_st != S_IDLE ? 1 : 0) | (c->tx_n < 16 ? 2 : 0) | (c->tx_n ? 0 : 4) | (c->rx_n ? 8 : 0) |
+         (c->rx_n >= 16 ? 16 : 0) | (c->active ? 32 : 0) | (c->s_st != S_IDLE ? 64 : 0);
+}
+
+static u32 i2c_clear(I2c *c, u32 bits) {
+  if (peeking) return (c->raw & bits) ? 1 : 0;
+  u32 was = c->raw & bits;
+  c->raw &= ~bits;
+  return was ? 1 : 0;
+}
+
+static u32 i2c_read(int n, u32 r) {
+  I2c *c = &i2c[n];
+  u32 v = 0;
+  switch (r) {
+    case 0x00: return c->con;
+    case 0x04: return c->tar;
+    case 0x08: return c->sar;
+    case 0x10:
+      if (!c->rx_n) {
+        if (!peeking) c->raw |= 1;  // RX_UNDER
+        return 0;
+      }
+      v = c->rxf[c->rx_h & 15];
+      if (!peeking) {
+        c->rx_h++;
+        c->rx_n--;
+        i2c_flags(n);
+      }
+      return v;
+    case 0x14: return c->ss_h;
+    case 0x18: return c->ss_l;
+    case 0x1c: return c->fs_h;
+    case 0x20: return c->fs_l;
+    case 0x2c: return i2c_irq(n);
+    case 0x30: return c->mask;
+    case 0x34: return c->raw;
+    case 0x38: return c->rx_tl;
+    case 0x3c: return c->tx_tl;
+    case 0x40:
+      v = i2c_clear(c, 0x1feb);
+      if (!peeking) {
+        c->abrt = 0;
+        c->abrt_hold = 0;
+      }
+      break;
+    case 0x44: v = i2c_clear(c, 1); break;
+    case 0x48: v = i2c_clear(c, 2); break;
+    case 0x4c: v = i2c_clear(c, 8); break;
+    case 0x50: v = i2c_clear(c, 0x20); break;
+    case 0x54:
+      v = i2c_clear(c, 0x40);
+      if (!peeking) {
+        c->abrt = 0;
+        c->abrt_hold = 0;
+      }
+      break;
+    case 0x58: v = i2c_clear(c, 0x80); break;
+    case 0x5c: v = i2c_clear(c, 0x100); break;
+    case 0x60: v = i2c_clear(c, 0x200); break;
+    case 0x64: v = i2c_clear(c, 0x400); break;
+    case 0x68: v = i2c_clear(c, 0x800); break;
+    case 0xa8: v = i2c_clear(c, 0x1000); break;
+    case 0x6c: return c->enable;
+    case 0x70: return i2c_status(c);
+    case 0x74: return c->tx_n;
+    case 0x78: return c->rx_n;
+    case 0x7c: return c->sda_hold;
+    case 0x80: return c->abrt;
+    case 0x88: return c->dma_cr;
+    case 0x8c: return c->dma_tdlr;
+    case 0x90: return c->dma_rdlr;
+    case 0x94: return c->sda_setup;
+    case 0x98: return c->ack_gc;
+    case 0x9c: return c->enable & 1;
+    case 0xa0: return c->spklen;
+    case 0xf4: return 0x000f0fee;
+    case 0xf8: return 0x3230312a;
+    case 0xfc: return 0x44570140;
+    default: return 0;
+  }
+  update_irqs();
+  return v;
+}
+
+static void i2c_write(int n, u32 r, u32 v) {
+  I2c *c = &i2c[n];
+  u64 t = access_cycles();
+  switch (r) {
+    case 0x00: c->con = v & 0x7ff; break;
+    case 0x04: c->tar = v & 0xfff; break;
+    case 0x08: c->sar = v & 0x3ff; break;
+    case 0x10:
+      if (c->abrt_hold) break;  // flushed until TX_ABRT is cleared
+      if (c->tx_n >= 16) {
+        c->raw |= 8;  // TX_OVER
+        break;
+      }
+      c->txf[(c->tx_h + c->tx_n++) & 15] = (u16)(v & 0x7ff);
+      i2c_flags(n);
+      if (c->st == M_ACK_WAIT) {
+        u32 peek = c->txf[c->tx_h & 15];
+        c->ack = ((peek & 0x400) || !((peek >> 8) & 1)) ? 1 : 0;
+        c->st = M_BIT_SET;
+        i2c_at(n, t);
+      } else {
+        i2c_master_try(n, t);
+        i2c_slave_feed(n);
+      }
+      break;
+    case 0x14: c->ss_h = v & 0xffff; break;
+    case 0x18: c->ss_l = v & 0xffff; break;
+    case 0x1c: c->fs_h = v & 0xffff; break;
+    case 0x20: c->fs_l = v & 0xffff; break;
+    case 0x30: c->mask = v & 0x1fff; break;
+    case 0x38: c->rx_tl = v & 0xff; break;
+    case 0x3c: c->tx_tl = v & 0xff; break;
+    case 0x6c:
+      if ((v & 2) && c->active) {
+        i2c_abort(n, 1u << 16);  // user abort
+        c->cmd |= 0x200;
+        c->st = M_STOP_A;
+        i2c_at(n, t);
+      }
+      c->enable = v & 5;
+      if (!(v & 1)) {
+        c->tx_n = c->rx_n = 0;
+        c->st = M_IDLE;
+        c->s_st = S_IDLE;
+        c->active = 0;
+        i2c_drive_lines(n, 1, 1);
+        ev_set(EV_I2C0 + n, ~0ull);
+      } else {
+        c->s_scl = i2c_scl_in(n);
+        c->s_sda = i2c_sda_in(n);
+        i2c_master_try(n, t);
+      }
+      break;
+    case 0x7c: c->sda_hold = v; break;
+    case 0x84: break;
+    case 0x88: c->dma_cr = v & 3; break;
+    case 0x8c: c->dma_tdlr = v & 15; break;
+    case 0x90: c->dma_rdlr = v & 15; break;
+    case 0x94: c->sda_setup = v & 0xff; break;
+    case 0x98: c->ack_gc = v & 1; break;
+    case 0xa0: c->spklen = v & 0xff; break;
+  }
+  i2c_flags(n);
+}

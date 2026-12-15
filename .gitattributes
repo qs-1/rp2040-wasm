@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.wasm binary
+*.uf2 binary
+*.bin binary
