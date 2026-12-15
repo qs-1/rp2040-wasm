@@ -134,6 +134,9 @@ typedef struct {
   u32 idle_pc, idle_addr, idle_val, idle_stores, idle_have, idle_others;
   u32 idle_r[15], idle_nz, idle_cf, idle_vf;
   u64 idle_t, idle_until;
+  // Cycles it went past without running them, waiting in a loop; and the part of a cycle `slowed` is owed.
+  u64 idled;
+  u32 owed;
 } Core;
 
 static Core cores[2];
@@ -1136,6 +1139,49 @@ INLINE u32 add_flags_l(u32 *nz, u32 *cf, u32 *vf, u32 a, u32 b, u32 carry) {
   return res;
 }
 
+// How much longer instructions take than they should, in 256ths of their own time: 0 is the chip as it is. The
+// rest of the chip keeps its time, so on a host that can't keep up, a program still runs by the real clock and
+// only gets less done, as it would on a slower processor. Loops that only wait aren't slowed.
+static u32 slowed;
+
+// Where each compiled block of flash code went next, by its function: `next` is the likeliest (a running majority,
+// `sure` how far ahead), `other` the last that wasn't it, `at` the branch a trace left by (0 its end). A block that
+// has run TRACE_AT times is asked for again (trace_req), to be made into a trace: it and the blocks it most likely
+// goes on into, compiled as one function. Its own function is kept, for when the flash under any trace (trace_page)
+// changes, which undoes them all.
+#define TRACE_AT 1024
+#define HOPS 16384
+#define TRACES 4096
+static struct { u32 next, other, at; u16 n, sure; } hop[HOPS];
+static u32 left_at;  // the branch the code that ran last left a trace by; 1 if it was left for the interpreter
+static struct { u32 pc, fn; } trace[TRACES];
+static u32 trace_n, trace_req[TRACES], trace_req_n, trace_undone;
+static u8 trace_page[FLASH_SIZE >> 12];
+static NOINLINE void hop_seen(u32 fn, u32 from, u32 next) {
+  u32 at = left_at;
+  if (at == 1) return;
+  if (hop[fn].next == next && hop[fn].at == at) hop[fn].sure++;
+  else if (!hop[fn].sure) hop[fn].other = hop[fn].next, hop[fn].next = next, hop[fn].at = at, hop[fn].sure = 1;
+  else hop[fn].other = next, hop[fn].sure--;
+  if (++hop[fn].n == TRACE_AT && from >> 24 == 0x10 && trace_req_n < TRACES) trace_req[trace_req_n++] = from;
+}
+
+// From one compiled block straight into the next, while nothing needs looking at between them. (On its own, as a
+// host's compiler does better by a small function than by a loop in run_core.)
+static NOINLINE void run_blocks(Core *c, Dec *d) {
+  for (;;) {
+    u32 fn = d->imm, from = c->pc;
+    if (fn < HOPS && hop[fn].n < TRACE_AT) {
+      left_at = 0;
+      ((jitfn)(uintptr_t)fn)(c);
+      hop_seen(fn, from, c->pc);
+    } else ((jitfn)(uintptr_t)fn)(c);
+    if (c->state != RUN || c->check || c->cycles >= c->limit) break;
+    d = dec_ptr(c->pc);
+    if (!d || d->op != OP_JIT || d->a != c->pc >> 24) break;
+  }
+}
+
 static void run_core(Core *c, u64 limit) {
   cur = c;
   c->limit = limit;
@@ -1147,7 +1193,7 @@ static void run_core(Core *c, u64 limit) {
   }
   c->check = 1;
   u32 *r = c->r;
-  u64 start = c->cycles;
+  u64 start = c->cycles, idled = c->idled;
   u32 NZ, CF, VF, PC;
   u64 CYC, LIM;
   SYNC_IN;
@@ -1430,13 +1476,7 @@ static void run_core(Core *c, u64 limit) {
         if ((pc >> 24) != a) { decode(pc, d); CYC--; continue; }
         CYC--;
         SYNC_OUT;
-        // From one compiled block straight into the next, while nothing needs looking at between them.
-        for (;;) {
-          ((jitfn)(uintptr_t)d->imm)(c);
-          if (c->state != RUN || c->check || c->cycles >= c->limit) break;
-          d = dec_ptr(c->pc);
-          if (!d || d->op != OP_JIT || d->a != c->pc >> 24) break;
-        }
+        run_blocks(c, d);
         SYNC_IN;
         HEAT(PC);
         if (c->state != RUN) goto out;
@@ -1455,6 +1495,11 @@ static void run_core(Core *c, u64 limit) {
 out:
   SYNC_OUT;
   c->instructions += c->cycles - start;
+  if (slowed) {
+    u64 owed = (c->cycles - start - (c->idled - idled)) * slowed + c->owed;
+    c->cycles += owed >> 8;
+    c->owed = owed & 255;
+  }
   if (c->state != RUN && c->cycles < limit) c->cycles = limit;
   cur = 0;
 }
@@ -1540,6 +1585,95 @@ EXPORT(rp_prof_buf) u32 *rp_prof_buf(void) { return prof_pc; }
 // ---------------------------------------------------------------- JIT support (the compiler is jit.mjs)
 
 static Dec scratch_dec;
+// Installs table index `fn` for the trace that starts with the block at `pc`, whose own is `block`, or for the one that
+// takes over from it; 0 if it can't. Where it goes is watched too, if `watch`, and it's asked for again.
+EXPORT(rp_jit_trace) u32 rp_jit_trace(u32 pc, u32 fn, u32 block, u32 watch) {
+  Dec *d = dec_ptr(pc);
+  if (!d || d->op != OP_JIT) return 0;
+  u32 i = 0;
+  while (i < trace_n && trace[i].pc != pc) i++;
+  if (i == trace_n) {
+    if (d->imm != block || trace_n >= TRACES) return 0;
+    trace[trace_n].pc = pc;
+    trace[trace_n++].fn = block;
+  }
+  d->imm = fn;
+  if (fn < HOPS) hop[fn].n = watch ? 0 : TRACE_AT, hop[fn].sure = 0;
+  return 1;
+}
+// A block's function again, as `fn`; 0 if it isn't there any more. The trace that starts with it goes.
+EXPORT(rp_jit_replace) u32 rp_jit_replace(u32 pc, u32 was, u32 fn) {
+  Dec *d = dec_ptr(pc);
+  if (!d || d->op != OP_JIT || d->a != pc >> 24) return 0;
+  if (was < HOPS && fn < HOPS) hop[fn] = hop[was];
+  for (u32 i = 0; i < trace_n; i++)
+    if (trace[i].pc == pc) {
+      trace[i] = trace[--trace_n];
+      d->imm = was;
+      break;
+    }
+  if (d->imm != was) return 0;
+  d->imm = fn;
+  return 1;
+}
+// The trace being made goes through the instruction at `pc`.
+EXPORT(rp_jit_trace_through) void rp_jit_trace_through(u32 pc) { trace_page[((pc & 0xffffff) % FLASH_SIZE) >> 12] = 1; }
+static int traces_touch(u32 off, u32 n) {
+  for (u32 p = off >> 12; p <= (off + n) >> 12 && p < FLASH_SIZE >> 12; p++)
+    if (trace_page[p]) return 1;
+  return 0;
+}
+static void traces_undo(void) {
+  for (u32 i = 0; i < trace_n; i++) {
+    Dec *d = dec_ptr(trace[i].pc);
+    if (d && d->op == OP_JIT) d->imm = trace[i].fn;
+    if (trace[i].fn < HOPS) hop[trace[i].fn].n = hop[trace[i].fn].sure = 0;
+  }
+  memset(trace_page, 0, sizeof trace_page);
+  trace_n = trace_req_n = 0;
+  trace_undone++;
+}
+EXPORT(rp_jit_undone) u32 rp_jit_undone(void) { return trace_undone; }
+EXPORT(rp_jit_trace_n) u32 rp_jit_trace_n(void) { return trace_req_n; }
+EXPORT(rp_jit_trace_buf) u32 *rp_jit_trace_buf(void) { return trace_req; }
+EXPORT(rp_jit_trace_clear) void rp_jit_trace_clear(void) { trace_req_n = 0; }
+// Where the block with function `fn` mostly goes on to, or 0 if that's not settled.
+EXPORT(rp_jit_next) u32 rp_jit_next(u32 fn) {
+  return fn < HOPS && hop[fn].n >= 32 && hop[fn].sure * 2 >= hop[fn].n ? hop[fn].next : 0;
+}
+// The branch it mostly leaves by, if it's a trace: 0 its end.
+EXPORT(rp_jit_by) u32 rp_jit_by(u32 fn) { return fn < HOPS ? hop[fn].at : 0; }
+// Whether it goes to `pc` at times.
+EXPORT(rp_jit_goes) u32 rp_jit_goes(u32 fn, u32 pc) {
+  return fn < HOPS && hop[fn].n >= 32 && (hop[fn].next == pc || hop[fn].other == pc);
+}
+
+// A compiled block left before the instruction at `pc`, whose address isn't in RAM or flash: the interpreter does it.
+// One that keeps doing that is asked for again, with a call into the core there (slow_req).
+#define SLOWS 1024
+static u8 slow_seen[16384];
+static u32 slow_req[SLOWS], slow_req_n;
+EXPORT(rp_jit_slow) void rp_jit_slow(u32 pc) {
+  left_at = 1;
+  u8 *n = &slow_seen[(pc >> 1) & 16383];
+  if (*n < 8) (*n)++;
+  else if (slow_req_n < SLOWS) slow_req[slow_req_n++] = pc, *n = 0;
+}
+// Nothing compiled is in use any more, and nothing is known of any program.
+static u32 jit_fresh;
+static void jit_forget(void) {
+  traces_undo();
+  memset(hop, 0, sizeof hop);
+  memset(heat, 0, sizeof heat);
+  memset(slow_seen, 0, sizeof slow_seen);
+  jit_req_n = slow_req_n = 0;
+  jit_fresh++;
+}
+EXPORT(rp_jit_fresh) u32 rp_jit_fresh(void) { return jit_fresh; }
+EXPORT(rp_jit_slow_n) u32 rp_jit_slow_n(void) { return slow_req_n; }
+EXPORT(rp_jit_slow_buf) u32 *rp_jit_slow_buf(void) { return slow_req; }
+EXPORT(rp_jit_slow_clear) void rp_jit_slow_clear(void) { slow_req_n = 0; }
+
 EXPORT(rp_jit_enable) void rp_jit_enable(int on) { jit_enabled = (u32)on; }
 EXPORT(rp_jit_req_n) u32 rp_jit_req_n(void) { return jit_req_n; }
 EXPORT(rp_jit_req_buf) u32 *rp_jit_req_buf(void) { return jit_req; }
@@ -1608,8 +1742,10 @@ EXPORT(rp_layout) u32 rp_layout(int k) {
     case 15: return CODE_SHIFT;
     case 16: return (u32)__builtin_offsetof(Core, stores);
     case 17: return (u32)__builtin_offsetof(Core, skip);
+    case 18: return (u32)(uintptr_t)&left_at;
     default: return 0;
   }
 }
 EXPORT(rp_test_run) void rp_test_run(u32 n) { run_core(&cores[0], cores[0].cycles + n); }
 EXPORT(rp_test_cycles) u32 rp_test_cycles(void) { return (u32)cores[0].cycles; }
+EXPORT(rp_test_instr) u32 rp_test_instr(void) { return (u32)cores[0].instructions; }

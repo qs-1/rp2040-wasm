@@ -8,11 +8,12 @@ const uf2 = readFileSync('tests/fixtures/micropython.uf2');
 const jit = process.env.PICO_JIT !== '0';
 
 /** MicroPython with `pins` watched, after `ms` with `code` pasted at its prompt: what it printed, every pin change, its state. */
-async function run(code: string, { pins = 0, skip = true, ms = 600 } = {}) {
+async function run(code: string, { pins = 0, skip = true, ms = 600, speed = 0 } = {}) {
   const chip = await RP2040.create({ rom, jit });
   const x = chip.exports as any;
   x.rp_test_idle_skip(skip ? 1 : 0);
   chip.loadUf2(uf2);
+  if (speed) chip.cpuSpeed = speed;
   chip.usb(true);
   x.rp_pins_seen(pins, 0);
   const edges: number[] = [];
@@ -197,3 +198,44 @@ print('-end-')
   expect(words).toBeGreaterThanOrEqual(14000);
   expect(wrong.slice(0, 5)).toEqual([]);
 });
+
+it('slower cores leave the clock, the timers and the peripherals as they are', async () => {
+  // A PWM pin, a timer's interrupts and a UART, with the program counting as fast as it can meanwhile.
+  const code = `
+import time
+from machine import Pin, PWM, Timer, UART
+n = [0]
+def tick(t): n[0] += 1
+p = PWM(Pin(2)); p.freq(5000); p.duty_u16(20000)
+u = UART(1, 115200, tx=Pin(4), rx=Pin(5))
+def main():
+    tm = Timer(freq=100, mode=Timer.PERIODIC, callback=tick)
+    t0 = time.ticks_us(); k = 0
+    while time.ticks_diff(time.ticks_us(), t0) < 200_000: k += 1
+    n0 = n[0]; tm.deinit(); u.write('hello')
+    print(k, n0)
+main()`;
+  const pins = (1 << 2) | (1 << 4);
+  const whole = await run(code, { pins }),
+    half = await run(code, { pins, speed: 0.5 }),
+    again = await run(code, { pins, speed: 1 });
+  expect(again).toEqual(whole);
+  const [k, ticks] = whole.said[0].split(' ').map(Number);
+  const [k2, ticks2] = half.said[0].split(' ').map(Number);
+  expect(k2 / k).toBeGreaterThan(0.45);
+  expect(k2 / k).toBeLessThan(0.55);
+  expect(Math.abs(ticks2 - ticks)).toBeLessThanOrEqual(1);
+  // The PWM's and the UART's edges are as far apart as before.
+  const gaps = (r: typeof whole, pin: number) => {
+    const at: number[] = [];
+    let was = 0;
+    for (let i = 0; i < r.edges.length; i += 3) {
+      const level = (r.edges[i + 1] >> pin) & 1;
+      if (level !== was) at.push(r.edges[i]);
+      was = level;
+    }
+    return at.map((t, i) => t - (at[i - 1] ?? t));
+  };
+  expect(gaps(half, 2).slice(100, 400)).toEqual(gaps(whole, 2).slice(100, 400));
+  expect(gaps(half, 4).slice(-20)).toEqual(gaps(whole, 4).slice(-20));
+}, 60_000);

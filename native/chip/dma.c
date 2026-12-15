@@ -80,6 +80,23 @@ static u32 dma_on_spi(int i) {
   return 0;
 }
 
+// The channel that does nothing but copy RAM to SPI port `i`'s data register at its request, with more than its last
+// transfer to go: nobody sees those but the port, so they can be gone through along with its words (serial.c). -1 if no
+// channel waits on the port, -2 if one does some other way.
+static int dma_feeds_spi(int i) {
+  int k = -1;
+  EACH_BUSY(j) {
+    const Dch *c = &dch[j];
+    if (((c->ctrl >> 16) & 0x1f) != 8 + (u32)i) continue;
+    if (k >= 0 || !(c->ctrl & 1) || (c->ctrl & (1u << 15 | 1u << 5)) || c->count < 2) return -2;
+    if (c->write != 0x4003c008u + 0x4000u * (u32)i || c->read >> 28 != 2) return -2;
+    if ((sniff_ctrl & 1) && ((sniff_ctrl >> 1) & 15) == j) return -2;
+    k = (int)j;
+  }
+  return k;
+}
+static u32 dma_left(int k) { return dch[k].count; }
+
 static void dma_dreq_taken(u32 treq) {
   if (treq >= 24 && treq < 32 && pwm[treq - 24].dreq) pwm[treq - 24].dreq--;
   if (treq >= 0x3b && treq <= 0x3e) {
@@ -141,6 +158,20 @@ static void dma_finish(int i) {
   update_irqs();
 }
 
+// The channel that moves next: round robin among those that can, the high priority ones first; -1 if none can.
+static int dma_pick(void) {
+  u32 rr = dma_rr % DMA_CH, m = (dma_on >> rr | dma_on << (DMA_CH - rr)) & ((1u << DMA_CH) - 1);
+  int low = -1;
+  for (; m; m &= m - 1) {
+    int i = (int)((rr + (u32)__builtin_ctz(m)) % DMA_CH);
+    u32 ctrl = dch[i].ctrl, high = ctrl & 2;
+    if (!(ctrl & 1) || (!high && low >= 0) || !dma_dreq((ctrl >> 15) & 0x3f)) continue;
+    if (high) return i;
+    low = i;
+  }
+  return low;
+}
+
 static void dma_catchup(u64 t);
 
 static void dma_trigger(int i) {
@@ -156,8 +187,9 @@ static void dma_trigger(int i) {
   c->count = c->reload;
   dma_on |= 1u << i;
   dma_idle = 0;
-  // An SPI port it's paced by goes by events from here.
+  // An SPI port that had nothing waiting on it does from here, and this core is the one that uses it.
   spi_upto(access_cycles());
+  if (serving() && (c->write == 0x4003c008u || c->write == 0x40040008u)) spi_user[c->write == 0x40040008u] = serving();
   spi_settle();
   if (!c->count) {
     dma_finish(i);
@@ -171,6 +203,20 @@ static u32 ring(u32 addr, u32 step, u32 bits) {
   if (!bits) return addr + step;
   u32 m = (1u << bits) - 1;
   return (addr & ~m) | ((addr + step) & m);
+}
+
+// The next transfer of a channel that feeds a port, but for its last.
+static void dma_feed(int i) {
+  Dch *c = &dch[i];
+  u32 ctrl = c->ctrl, size = (ctrl >> 2) & 3;
+  if (size == 3) size = 2;
+  u32 v = dma_bus_read(c->read, size);
+  if (size == 2 && (ctrl & (1u << 22))) v = __builtin_bswap32(v);
+  else if (size == 1 && (ctrl & (1u << 22))) v = (u32)__builtin_bswap16((u16)v);
+  // A byte goes to all four lanes of a register, so two of them reach this one.
+  spi_fill(c->write == 0x40040008u, size ? v : v * 0x101u);
+  if (ctrl & (1u << 4)) c->read = ring(c->read, 1u << size, (ctrl >> 10) & 1 ? 0 : (ctrl >> 6) & 15);
+  c->count--;
 }
 
 static void dma_move(int i) {
@@ -206,17 +252,7 @@ static void dma_catchup(u64 t) {
   dma_idle = 0;
   int any = 0;
   while (dma_t <= t) {
-    int pick = -1;
-    for (int pass = 0; pass < 2 && pick < 0; pass++)
-      for (int k = 0; k < DMA_CH; k++) {
-        int i = (int)((dma_rr + k) % DMA_CH);
-        Dch *c = &dch[i];
-        if (!((dma_on >> i) & 1) || !(c->ctrl & 1)) continue;
-        if (pass == 0 && !(c->ctrl & 2)) continue;
-        if (!dma_dreq((c->ctrl >> 15) & 0x3f)) continue;
-        pick = i;
-        break;
-      }
+    int pick = dma_pick();
     if (pick < 0) {
       dma_idle = 1;
       break;
@@ -283,7 +319,10 @@ static void dma_reset(void) {
 }
 
 static u32 dma_read(u32 r) {
-  if (!peeking) dma_catchup(access_cycles());
+  if (!peeking) {
+    spi_upto(access_cycles());
+    dma_catchup(access_cycles());
+  }
   if (r < 0x300) {
     int i = (int)(r >> 6);
     if (i >= DMA_CH) return 0;
@@ -326,6 +365,7 @@ static u32 dma_read(u32 r) {
 }
 
 static void dma_write(u32 r, u32 v) {
+  spi_upto(access_cycles());
   dma_catchup(access_cycles());
   if (r < 0x300) {
     int i = (int)(r >> 6);

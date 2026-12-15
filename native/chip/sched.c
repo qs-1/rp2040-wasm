@@ -15,7 +15,7 @@ static void timer_event(u64 t);
 static void wdog_event(u64 t);
 static void rtc_event(u64 t);
 static void uart_event(int i, u64 t);
-static void spi_event(int i, u64 t);
+static void spi_wake(int i, u64 t);
 static void i2c_event(int i, u64 t);
 static void pwm_event(u64 t);
 static void adc_event(u64 t);
@@ -67,8 +67,8 @@ static void events_run(u64 t) {
       case EV_RTC: rtc_event(at); break;
       case EV_UART0: uart_event(0, at); break;
       case EV_UART1: uart_event(1, at); break;
-      case EV_SPI0: spi_event(0, at); break;
-      case EV_SPI1: spi_event(1, at); break;
+      case EV_SPI0: spi_wake(0, at); break;
+      case EV_SPI1: spi_wake(1, at); break;
       case EV_I2C0: i2c_event(0, at); break;
       case EV_I2C1: i2c_event(1, at); break;
       case EV_PWM: pwm_event(at); break;
@@ -146,7 +146,8 @@ static void rec_push(u64 t, u32 mask, u32 out, u32 oe, u32 kind, u32 a, u32 b) {
     i--;
   }
   recs[i] = (Rec){(u32)t, (u32)(t >> 32), mask, out, oe, kind, a, b};
-  if (rec_n > REC_CAP - 256) stop_now(STOP_FULL);
+  // (Room left for what the ports' words on demand can still bring at once: SPI_AHEAD.)
+  if (rec_n > REC_CAP - 4352) stop_now(STOP_FULL);
 }
 
 // ---------------------------------------------------------------- IO_BANK0 and PADS_BANK0
@@ -280,8 +281,36 @@ typedef struct {
 static Tap taps[NTAPS];
 static u32 tap_pins;
 static u32 tap_sels;  // the serial ones' selects
+static u32 tap_serial, tap_i2s;  // all the pins of each kind
 
 static u32 pin_level(u32 p) { return (((pin_out & pin_oe) | (pin_in & ~pin_oe)) >> p) & 1; }
+
+// A rising clock of an I2S tap, with its select and data.
+static void tap_i2s_clock(int i, Tap *k, u32 ws, u32 d) {
+  // This bit is the last of the channel the select was on at the clock before.
+  u32 ch = k->last_ws;
+  k->last_ws = ws;
+  if (ch != k->ch) {
+    u32 n = k->n < 32 ? k->n : 32;
+    if (n) rec_push(access_cycles(), 0, pin_out, pin_oe, 3, (u32)i | k->ch << 8 | n << 16, n < 32 ? k->acc << (32 - n) : k->acc);
+    k->ch = ch;
+    k->n = k->acc = 0;
+  }
+  if (k->n < 32) k->acc = k->acc << 1 | d;
+  k->n++;
+}
+
+// A change on pins only I2S taps follow, all of them outputs now at `out` (pio_quiet).
+static void taps_quiet(u32 out) {
+  spi_stale = 1;
+  for (int i = 0; i < NTAPS; i++) {
+    Tap *k = &taps[i];
+    if (k->mode != TAP_I2S) continue;
+    u32 c = (out >> k->clk) & 1, was = k->last_clk;
+    k->last_clk = c;
+    if (c && !was) tap_i2s_clock(i, k, (out >> k->sel) & 1, (out >> k->dat) & 1);
+  }
+}
 
 static void taps_edge(u32 diff) {
   u32 whole = spi_whole_clocks();
@@ -304,19 +333,7 @@ static void taps_edge(u32 diff) {
         rec_push(access_cycles(), 0, pin_out, pin_oe, 1, (u32)i | 8u << 8, k->acc & 0xff);
         k->n = k->acc = 0;
       }
-    } else {
-      // This bit is the last of the channel the select was on at the clock before.
-      u32 ch = k->last_ws;
-      k->last_ws = pin_level(k->sel);
-      if (ch != k->ch) {
-        u32 n = k->n < 32 ? k->n : 32;
-        if (n) rec_push(access_cycles(), 0, pin_out, pin_oe, 3, (u32)i | k->ch << 8 | n << 16, n < 32 ? k->acc << (32 - n) : k->acc);
-        k->ch = ch;
-        k->n = k->acc = 0;
-      }
-      if (k->n < 32) k->acc = k->acc << 1 | d;
-      k->n++;
-    }
+    } else tap_i2s_clock(i, k, pin_level(k->sel), d);
   }
 }
 
@@ -324,9 +341,12 @@ static void taps_set(int i, u32 mode, u32 clk, u32 dat, u32 sel) {
   Tap *k = &taps[i];
   *k = (Tap){mode, clk, dat, sel, 0, 0, 0, 0, 0};
   k->last_clk = pin_level(clk);
-  tap_pins = tap_sels = 0;
-  for (int j = 0; j < NTAPS; j++)
-    if (taps[j].mode == TAP_SERIAL && taps[j].sel < NPINS) tap_sels |= 1u << taps[j].sel;
+  tap_pins = tap_sels = tap_serial = tap_i2s = 0;
+  for (int j = 0; j < NTAPS; j++) {
+    u32 s = taps[j].sel < NPINS ? 1u << taps[j].sel : 0, all = 1u << taps[j].clk | 1u << taps[j].dat | s;
+    if (taps[j].mode == TAP_SERIAL) tap_sels |= s, tap_serial |= all;
+    else if (taps[j].mode == TAP_I2S) tap_i2s |= all;
+  }
   for (int j = 0; j < NTAPS; j++)
     if (taps[j].mode) tap_pins |= 1u << taps[j].clk | (taps[j].sel < NPINS ? 1u << taps[j].sel : 0);
 }

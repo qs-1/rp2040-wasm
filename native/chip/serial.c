@@ -312,9 +312,17 @@ static u32 spi_spo(Spi *s) { return (s->cr0 >> 6) & 1; }
 static u32 spi_sph(Spi *s) { return (s->cr0 >> 7) & 1; }
 
 static u32 spi_catching;  // going through words on demand, below: nothing waits on those
+static int spi_fed[2] = {-1, -1};  // the DMA channel gone through along with them, or -1
+
+static void spi_fill(int i, u32 v) {
+  Spi *s = &spi[i];
+  if (s->tx_n < 8) s->txf[(s->tx_h + s->tx_n++) & 7] = (u16)v;
+}
 
 static void spi_flags(int i) {
   Spi *s = &spi[i];
+  if (spi_catching && spi_fed[i] >= 0)
+    while (s->tx_n < 8 && dma_left(spi_fed[i]) > 1) dma_feed(spi_fed[i]);
   u32 was = spi_irq(i);
   s->ris = (s->ris & 3) | (s->rx_n >= 4 ? 4 : 0) | (s->tx_n <= 4 ? 8 : 0);
   if (s->rx_n && !s->busy && !s->tx_n) s->ris |= 2;  // receive timeout, near enough
@@ -353,6 +361,9 @@ static u32 spi_watched(int i) {
 // its moments that anything else could see, and each is known beforehand. So they aren't scheduler events, which
 // stopped both cores twice a byte: they're gone through, in order and at their own cycles, when a register of the
 // port is used, before a pin or what reads it changes, and when the cores stop.
+// A DMA channel that only feeds the port from RAM is gone through with them, all but its last transfer, which is an
+// event: that it's done is something others wait on. (It can then read RAM as late as the end of the cores' turn, as
+// one core can the other's.)
 static u64 spi_at[2] = {~0ull, ~0ull};
 // The core that last wrote to the port. The cores take turns, so the other can be ahead of it: a word gone through
 // up to there would be over, and its pins free to change, before this core got to it.
@@ -360,15 +371,32 @@ static Core *spi_user[2];
 
 // How far port `i` can be gone through for something happening at `t`: to the core that uses it, if that's behind.
 static u64 spi_reach(int i, u64 t) {
+  // While DMA feeds it there's no end to its words to see before the event.
+  if (spi_fed[i] >= 0) return t;
   Core *c = serving(), *u = spi_user[i];
   return c && u && c != u && u->cycles < t ? u->cycles : t;
 }
 
 static u32 spi_private(int i) {
   Spi *s = &spi[i];
-  if (spi_catching) return 1;
+  if (spi_catching) return spi_fed[i] < 0 || dma_left(spi_fed[i]) > 1;
+  if (!s->whole || s->imsc || !spi_master(s)) return 0;
   // (The SDK leaves the DMA requests on; they matter only to a channel paced by them.)
-  return s->whole && !s->imsc && !(s->dmacr && dma_on_spi(i)) && spi_master(s) && !spi_watched(i);
+  int k = s->dmacr ? dma_feeds_spi(i) : -1;
+  return (k == -1 || (k >= 0 && (s->dmacr & 2))) && !spi_watched(i);
+}
+
+#define SPI_AHEAD 1000
+// When the channel that feeds the port gets to its last transfer, the port's next moment being `t`, or a little before.
+static u64 spi_fed_till(int i, u64 t) {
+  Spi *s = &spi[i];
+  // It moves one for each word that starts, once the FIFO is full.
+  u32 free = 8 - s->tx_n, left = dma_left(spi_fed[i]) - 1, gap = spi_sph(s) ? 0 : (u32)at_frac(0, s->half, 2);
+  if (left <= free) return t;
+  left -= free + 1;
+  // Not too far: each word is a note or two for the host, which has room for so many.
+  if (left > SPI_AHEAD) left = SPI_AHEAD;
+  return t + (s->busy ? gap : 0) + (u64)left * (at_frac(0, s->half, 2 * s->n) + gap);
 }
 
 // The port's next moment: on demand if it can be, or an event.
@@ -376,10 +404,56 @@ static void spi_next(int i, u64 t) {
   u32 priv = t != ~0ull && spi_private(i);
   spi_at[i] = priv ? t : ~0ull;
   spi_due = spi_at[0] < spi_at[1] ? spi_at[0] : spi_at[1];
-  if (!priv || ev_at[EV_SPI0 + i] != ~0ull) ev_set(EV_SPI0 + i, priv ? ~0ull : t);
+  if (spi_catching && (priv || t == ~0ull)) return;
+  spi_fed[i] = priv && (spi[i].dmacr & 2) ? dma_feeds_spi(i) : -1;
+  u64 ev = !priv ? t : spi_fed[i] >= 0 ? spi_fed_till(i, t) : ~0ull;
+  if (ev_at[EV_SPI0 + i] != ev) ev_set(EV_SPI0 + i, ev);
 }
 
-static int spi_tap(int i);
+static int spi_sink(int i);
+static void spi_event(int i, u64 t);
+
+static double spi_half(Spi *s) {
+  u32 cpsr = s->cpsr & 0xfe;
+  double peri_per_bit = (double)(cpsr ? cpsr : 2) * (((s->cr0 >> 8) & 0xff) + 1);
+  return peri_per_bit * hz_eff() / (clk_hz[CK_PERI] ? clk_hz[CK_PERI] : hz_eff()) / 2;
+}
+
+// A word for the part on the bus, at cycle `t`.
+static void spi_give(int tap, u32 word, u32 n, u64 t) {
+  for (u32 b = n; b >= 8; b -= 8) rec_push(t, 0, pin_out, pin_oe, 1, (u32)tap | 8u << 8, (word >> (b - 8)) & 0xff);
+}
+
+// The words of a port DMA feeds that end, with the next one started, by `till`: as spi_event and dma_feed would have
+// them, one after another, with nothing else to look at in between.
+static void spi_stream(int i, u64 till) {
+  Spi *s = &spi[i];
+  int k = spi_fed[i];
+  u32 n = s->n, gap = spi_sph(s) ? 0 : (u32)at_frac(0, s->half, 2), len = (u32)at_frac(0, s->half, 2 * n);
+  if (!s->busy || !s->whole || (s->cr1 & 3) != 2 || n != spi_bits(s) || s->half != spi_half(s)) return;
+  u64 at = spi_at[i];
+  if (at + gap > till || s->tx_n != 8 || dma_left(k) < 2) return;
+  int tap = spi_sink(i);
+  u32 in = spi_miso(i) ? (1u << n) - 1 : 0, word = s->word, last = word;
+  do {
+    spi_rx_push(i, in);
+    last = word;
+    word = s->txf[s->tx_h++ & 7];
+    s->tx_n--;
+    s->t0 = at + gap;
+    if (tap >= 0) spi_give(tap, word, n, s->t0);
+    dma_feed(k);
+    at = s->t0 + len;
+  } while (at + gap <= till && dma_left(k) > 1);
+  s->word = word;
+  s->tx = last & 1;
+  s->in = 0;
+  s->cs = 0;
+  spi_stale = 1;
+  spi_at[i] = at;
+  spi_due = spi_at[0] < spi_at[1] ? spi_at[0] : spi_at[1];
+  spi_flags(i);
+}
 
 static void spi_catchup(u64 t) {
   if (spi_catching) return;
@@ -392,6 +466,11 @@ static void spi_catchup(u64 t) {
   for (;;) {
     int i = spi_at[1] < spi_at[0];
     if (spi_at[i] > reach[i]) i ^= 1;
+    // (A select PIO drives can change between words.)
+    if (spi_fed[i] >= 0 && !(tap_sels & (sel_mask[F_PIO0] | sel_mask[F_PIO1]))) {
+      u64 o = spi_at[i ^ 1];
+      spi_stream(i, o < reach[i] ? o : reach[i]);
+    }
     u64 at = spi_at[i];
     if (at == ~0ull || at > reach[i]) break;
     spi_at[i] = ~0ull;
@@ -410,7 +489,18 @@ static void spi_catchup(u64 t) {
 // Once what watches the pins may have changed: a port something now waits on goes by events from here.
 static void spi_settle(void) {
   for (int i = 0; i < 2; i++)
-    if (spi_at[i] != ~0ull && !spi_private(i)) spi_next(i, spi_at[i]);
+    if (spi_at[i] != ~0ull && (spi[i].dmacr || !spi_private(i))) spi_next(i, spi_at[i]);
+}
+
+// The port's event: its next moment, or with words on demand, the last transfer of the channel that feeds it.
+static void spi_wake(int i, u64 t) {
+  if (spi_at[i] == ~0ull) {
+    spi_event(i, t);
+    return;
+  }
+  spi_catchup(t);
+  if (spi_at[i] != ~0ull) spi_next(i, spi_at[i]);
+  dma_kick();
 }
 
 // The port drives its pins differently now. On demand, that waits till something looks at them.
@@ -426,6 +516,17 @@ static int spi_tap(int i) {
   return tap_on(__builtin_ctz(sck), __builtin_ctz(tx));
 }
 
+// The tap that gets the port's words now, or -1. Mode 0 or 3 shifts on the rising edge, as the tap reads it; a word
+// goes to the part only while its select is low (the port's own select is, while a word goes).
+static int spi_sink(int i) {
+  Spi *s = &spi[i];
+  int k = spi_tap(i);
+  if (k < 0 || spi_spo(s) != spi_sph(s)) return -1;
+  u32 sel = taps[k].sel;
+  u32 own = sel < NPINS && (spi_role[i][1] & sel_mask[F_SPI] & (1u << sel));
+  return sel < NPINS && !own && pin_level(sel) ? -1 : k;
+}
+
 static void spi_start(int i, u64 t) {
   Spi *s = &spi[i];
   if (s->busy || !s->tx_n || !(s->cr1 & 2) || !spi_master(s)) return;
@@ -437,10 +538,7 @@ static void spi_start(int i, u64 t) {
   s->j = 0;
   s->t0 = t;
   s->busy = 1;
-  u32 cpsr = s->cpsr & 0xfe;
-  if (!cpsr) cpsr = 2;
-  double peri_per_bit = (double)cpsr * (((s->cr0 >> 8) & 0xff) + 1);
-  s->half = peri_per_bit * hz_eff() / (clk_hz[CK_PERI] ? clk_hz[CK_PERI] : hz_eff()) / 2;
+  s->half = spi_half(s);
   s->whole = spi_private(i) || !spi_watched(i);
   s->cs = 0;
   if (s->whole) spi_next(i, at_frac(t, s->half, 2 * s->n));
@@ -451,15 +549,8 @@ static void spi_start(int i, u64 t) {
   }
   spi_pins(i);
   if (s->whole) {
-    // Mode 0 or 3 shifts on the rising edge, as the tap reads it; a word goes to the
-    // part only while its select is low (the port's own select is, while a word goes).
-    int k = spi_tap(i);
-    u32 sel = k >= 0 ? taps[k].sel : 31;
-    u32 own = sel < NPINS && (spi_role[i][1] & sel_mask[F_SPI] & (1u << sel));
-    if (k >= 0 && spi_spo(s) == spi_sph(s) && !(sel < NPINS && !own && pin_level(sel))) {
-      u32 n = s->n;
-      for (u32 b = n; b >= 8; b -= 8) rec_push(t, 0, pin_out, pin_oe, 1, (u32)k | 8u << 8, (s->word >> (b - 8)) & 0xff);
-    }
+    int k = spi_sink(i);
+    if (k >= 0) spi_give(k, s->word, s->n, t);
   }
   spi_flags(i);
 }

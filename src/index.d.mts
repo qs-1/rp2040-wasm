@@ -4,7 +4,9 @@ export const wasmUrl: URL;
 export const romUrl: URL;
 
 /** The core, compiled, from bytes, a URL or a fetch response; by default dist/rp2040.wasm. */
-export function compileCore(source?: BufferSource | URL | string | Response | WebAssembly.Module): Promise<WebAssembly.Module>;
+export function compileCore(
+  source?: BufferSource | URL | string | Response | WebAssembly.Module,
+): Promise<WebAssembly.Module>;
 
 /** The flash a UF2 file writes, as blocks of bytes and where each goes; empty if it isn't one for the RP2040. */
 export function uf2Blocks(bytes: Uint8Array): { address: number; data: Uint8Array }[];
@@ -60,6 +62,12 @@ export class RP2040 {
   readonly cycles: number;
   /** clk_sys now, Hz. */
   readonly clockHz: number;
+  /**
+   * How fast the cores get through their instructions, as a share of what the chip does: 1 (the default) is the chip.
+   * Below it the clock, the timers and the peripherals keep their time and only the program does less, so a host that
+   * can't keep up with the whole chip can still run it by the real clock. Loops that only wait cost nothing anyway.
+   */
+  cpuSpeed: number;
   /** Runs the chip on by `us` of its own time. */
   run(us: number): void;
   /** Runs the chip `cycles` clk_sys cycles on. */

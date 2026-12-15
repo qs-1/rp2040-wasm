@@ -6,8 +6,9 @@
 // write their file systems.
 
 static void flash_invalidate(u32 off, u32 n) {
+  if (traces_touch(off, n)) traces_undo();
   u32 from = (off >> 1) ? (off >> 1) - 1 : 0;
-  for (u32 i = from; i <= ((off + n) >> 1) && i < FLASH_SIZE / 2; i++) dflash[i].op = 0;
+  for (u32 i = from; i <= ((off + n) >> 1) && i < FLASH_SIZE / 2; i++) dflash[i].op = 0, heat[i & 0xffff] = 0;
 }
 
 // ---------------------------------------------------------------- the flash chip

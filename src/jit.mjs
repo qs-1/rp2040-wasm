@@ -11,6 +11,10 @@
 import * as O from './rp2040-ops.mjs';
 
 const MAX_INSNS = 48;
+// How far a trace goes: the likely path from a hot block, through this many instructions.
+const MAX_TRACE = 256;
+// How often a trace is made again, where the program turns out to go another way.
+const TRIES = 6;
 
 // ---- wasm encoding
 const uleb = (out, v) => {
@@ -117,8 +121,8 @@ const W = {
 };
 
 // imported functions (indices)
-const F = { rd32: 0, rd16: 1, rd8: 2, wr32: 3, wr16: 4, wr8: 5, inval: 6, bx: 7, sev: 8 };
-const N_IMPORTS = 9;
+const F = { rd32: 0, rd16: 1, rd8: 2, wr32: 3, wr16: 4, wr8: 5, inval: 6, bx: 7, sev: 8, slow: 9 };
+const N_IMPORTS = 10;
 // types
 const T_BLOCK = 0,
   T_RD = 1,
@@ -141,6 +145,7 @@ const L = {
   LV: 26,
   CYC: 27,
   W64: 28,
+  LIM: 29,
 };
 const R = (i) => 1 + i;
 
@@ -166,7 +171,8 @@ export function createJit(instance, opts = {}) {
     FLASH = lay(10),
     FLASH_SIZE = lay(11),
     CODE_PAGE = lay(12),
-    CODE_SHIFT = lay(15);
+    CODE_SHIFT = lay(15),
+    LEFT_AT = lay(18);
   const imports = {
     e: {
       mem: x.memory,
@@ -179,10 +185,11 @@ export function createJit(instance, opts = {}) {
       inval: x.rp_jit_inval,
       bx: x.rp_jit_bx,
       sev: x.rp_jit_sev,
+      slow: x.rp_jit_slow,
     },
   };
   const failed = new Set();
-  const stats = { blocks: 0, modules: 0, failed: 0, ms: 0 };
+  const stats = { blocks: 0, traces: 0, modules: 0, failed: 0, ms: 0 };
   const view = () => new DataView(x.memory.buffer);
 
   function decodeAt(pc) {
@@ -308,8 +315,89 @@ export function createJit(instance, opts = {}) {
     return { list, end: pc };
   }
 
-  // ---- code generation for one block; returns function body bytes
-  function genBlock(start, list, end) {
+  // The few instructions the conditional branch `d` skips over when it's taken, or null if it does anything else.
+  function skippedBy(d) {
+    const list = [];
+    for (let pc = d.pc + 2; pc < d.imm;) {
+      const i = list.length < 8 && decodeAt(pc);
+      if (!i || !BODY.has(i.op) || ends(i) || reaches.has(pc)) return null;
+      list.push(i);
+      pc += isWide(i.op) ? 4 : 2;
+      if (pc > d.imm) return null;
+    }
+    return list.length ? list : null;
+  }
+
+  // The instructions on the likeliest way from `start`, block after block, up to where it comes back to a block it
+  // has (`loops` if that's the first), or where it goes next isn't settled. Each that ends a block within it says
+  // where it goes on (`follow`), and a branch over a few instructions takes them along (`skips`, how many follow it).
+  // `ways` is what's known of where it goes at some of its branches, by their pc. Null if it would only be the first
+  // block.
+  function scanTrace(start, ways = new Map()) {
+    const list = [];
+    const been = new Set();
+    const returns = []; // where the calls made on the way go back to
+    let pc = start,
+      fn = installed.get(start),
+      blocks = 0,
+      end = start,
+      loops = false,
+      joined = false; // what's in the list last is what a branch skips
+    for (;;) {
+      if (fn === undefined || been.has(pc)) break;
+      const blk = scan(pc);
+      const last = blk.list[blk.list.length - 1];
+      if (!last || (list.length && list.length + blk.list.length > MAX_TRACE)) break;
+      // A block that loops on itself runs as a loop already: a trace would go round it once at a time.
+      if ((last.op === O.OP_B || last.op === O.OP_BCOND) && last.imm === pc) break;
+      been.add(pc);
+      // The one before goes on into this one.
+      if (list.length && !joined) list[list.length - 1].follow = pc;
+      joined = false;
+      list.push(...blk.list);
+      end = blk.end;
+      blocks++;
+      const over = last.op === O.OP_BCOND && last.imm > last.pc ? skippedBy(last) : null;
+      if (over && last.imm !== start && !been.has(last.imm)) {
+        // What comes after them ends as the block they start does, if it hasn't been a block of its own.
+        const after = installed.get(last.imm) ?? installed.get(blk.end);
+        if (after !== undefined && list.length + over.length + scan(last.imm).list.length <= MAX_TRACE) {
+          last.skips = over.length;
+          list.push(...over);
+          pc = end = last.imm;
+          fn = after;
+          joined = true;
+          continue;
+        }
+      }
+      const jumps = last.op === O.OP_BX || last.op === O.OP_POP;
+      if (last.op === O.OP_BL) returns.push(blk.end);
+      const back = (last.op === O.OP_BX && last.b === 14) || last.op === O.OP_POP ? returns.pop() : undefined;
+      const next = ways.get(last.pc) ?? back ?? x.rp_jit_next(fn) >>> 0;
+      // (A block that was left in the middle can have been seen going on where it can't.)
+      const can = (to) =>
+        jumps ||
+        (!ends(last) && to === blk.end) ||
+        ((last.op === O.OP_B || last.op === O.OP_BL || last.op === O.OP_BCOND) && to === last.imm) ||
+        (last.op === O.OP_BCOND && to === blk.end);
+      if (next === start || (jumps && !next && x.rp_jit_goes(fn, start))) {
+        loops = can(start) && last.op !== O.OP_BL;
+        break;
+      }
+      if (!next || !can(next) || next >>> 24 !== 0x10) break;
+      pc = next;
+      fn = installed.get(pc);
+    }
+    return blocks > 1 ? { list, end, loops } : null;
+  }
+
+  // The instructions that reach beyond RAM and flash, by pc: they call into the core. Any other that turns out to
+  // leaves the block instead, for the interpreter to do: a call in the middle, even one never made, has the host's
+  // compiler keep everything in memory around it.
+  const reaches = new Set();
+
+  // ---- code generation for one block, or a trace of several; returns function body bytes
+  function genBlock(start, list, end, loops = false) {
     const b = [];
     // how deep in blocks, loops and ifs the code being written is, so an early exit
     // can branch out to the block around the whole body
@@ -349,17 +437,17 @@ export function createJit(instance, opts = {}) {
       uleb(b, f);
     };
 
-    // register and flag usage
-    const rd = new Set(),
-      wr = new Set();
-    let flagsRead = false;
-    const flagsWr = { NZ: false, CF: false, VF: false };
-    const setsNZ = (f) => {
-      flagsWr.NZ = true;
-      if (f > 1) flagsWr.CF = true;
-      if (f > 2) flagsWr.VF = true;
-    };
-    for (const d of list) {
+    // the registers and flags an instruction reads and writes
+    const usage = (d) => {
+      const rd = new Set(),
+        wr = new Set(),
+        flagsWr = new Set();
+      let flagsRead = false;
+      const setsNZ = (f) => {
+        flagsWr.add('NZ');
+        if (f > 1) flagsWr.add('CF');
+        if (f > 2) flagsWr.add('VF');
+      };
       const { a, b: bb, c } = d;
       switch (d.op) {
         case O.OP_MOVS_R:
@@ -566,41 +654,77 @@ export function createJit(instance, opts = {}) {
           setsNZ(3);
           break;
       }
-    }
-    rd.delete(15);
-    wr.delete(15);
+      rd.delete(15);
+      wr.delete(15);
+      return { rd, wr, flagsRead, flagsWr };
+    };
 
     const last = list[list.length - 1];
     const lastLen = isWide(last.op) ? 4 : 2;
-    const isLoop = (last.op === O.OP_B || last.op === O.OP_BCOND) && last.imm === start;
+    const isTrace = list.some((d) => d.follow !== undefined || d.skips);
+    const isLoop = loops || ((last.op === O.OP_B || last.op === O.OP_BCOND) && last.imm === start && !last.skips);
 
-    // prologue: every register the block reads or writes, so a block left early
-    // writes back the values it had then
-    for (const i of new Set([...rd, ...wr])) {
+    // Registers and flags are loaded when first read, and those changed by then are written back where the code
+    // leaves. A loop has been through all of itself by the time it comes round, so it loads everything first.
+    const FLAGS = { NZ: OFF.nz, CF: OFF.cf, VF: OFF.vf };
+    const have = new Set(),
+      dirty = new Set();
+    const load1 = (k) => {
+      if (have.has(k)) return;
+      have.add(k);
       get(L.c);
-      mem(W.ld, OFF.r + 4 * i);
-      set(R(i));
-    }
-    if (flagsRead || flagsWr.NZ || flagsWr.CF || flagsWr.VF) {
-      get(L.c);
-      mem(W.ld, OFF.nz);
-      set(L.NZ);
-      get(L.c);
-      mem(W.ld, OFF.cf);
-      set(L.CF);
-      get(L.c);
-      mem(W.ld, OFF.vf);
-      set(L.VF);
-    }
+      mem(W.ld, typeof k === 'number' ? OFF.r + 4 * k : FLAGS[k]);
+      set(typeof k === 'number' ? R(k) : L[k]);
+    };
+    const loadFor = (u) => {
+      for (const i of u.rd) load1(i);
+      if (u.flagsRead) for (const f in FLAGS) load1(f);
+    };
+    const wrote = (u) => {
+      for (const k of [...u.wr, ...u.flagsWr]) {
+        have.add(k);
+        dirty.add(k);
+      }
+    };
+    const writeBack = () => {
+      for (const k of dirty) {
+        get(L.c);
+        get(typeof k === 'number' ? R(k) : L[k]);
+        mem(W.st, typeof k === 'number' ? OFF.r + 4 * k : FLAGS[k]);
+      }
+    };
+    if (isLoop)
+      for (const d of list) {
+        const u = usage(d);
+        loadFor(u);
+        for (const k of [...u.wr, ...u.flagsWr]) {
+          load1(k);
+          dirty.add(k);
+        }
+      }
     get(L.c);
     mem(W.ld64, OFF.cycles);
     set(L.CYC);
+    // Between the blocks of a trace the core would look at whether its turn is over. Only a call into the core can
+    // change that, so the limit is kept at hand and read again after each.
+    const limit = () => {
+      get(L.c);
+      mem(W.ld64, OFF.limit);
+      c64(0);
+      get(L.c);
+      mem(W.ld, OFF.check);
+      get(L.c);
+      mem(W.ld, OFF.state);
+      op(W.or);
+      op(W.eqz);
+      op(0x1b);
+      set(L.LIM);
+    };
+    if (isTrace) limit();
 
     // publish pc, cycle count, registers and flags before calling into the peripheral models (a read there
     // looks at them to tell a loop that waits: idle_seen in the core)
     let slow = false; // the instruction being written has a path into the peripherals
-    const live = [...new Set([...rd, ...wr])];
-    const flagsLive = flagsRead || flagsWr.NZ || flagsWr.CF || flagsWr.VF;
     const sync = (d, idx) => {
       slow = true;
       c32(1);
@@ -613,22 +737,8 @@ export function createJit(instance, opts = {}) {
       c64(idx + 1);
       op(W.add64);
       mem(W.st64, OFF.cycles);
-      for (const i of live) {
-        get(L.c);
-        get(R(i));
-        mem(W.st, OFF.r + 4 * i);
-      }
-      if (flagsLive) {
-        for (const [l, o] of [
-          [L.NZ, OFF.nz],
-          [L.CF, OFF.cf],
-          [L.VF, OFF.vf],
-        ]) {
-          get(L.c);
-          get(l);
-          mem(W.st, o);
-        }
-      }
+      writeBack();
+      tellStores();
     };
     // after a read from the peripherals: on by the cycles a loop that waits skipped
     const skipped = () => {
@@ -641,12 +751,16 @@ export function createJit(instance, opts = {}) {
       c64(0);
       mem(W.st64, OFF.skip);
     };
-    // every store is counted, so the core can tell a loop that changes nothing
-    const counted = (n = 1) => {
+    // Stores are counted, so the core can tell a loop that changes nothing: those made since it last heard, when it
+    // looks and where the code leaves. (It only matters that the count moves, not by how much.)
+    let stored = 0;
+    const counted = (n = 1) => (stored += n);
+    const tellStores = () => {
+      if (!stored) return;
       get(L.c);
       get(L.c);
       mem(W.ld, OFF.stores);
-      c32(n);
+      c32(stored);
       op(W.add);
       mem(W.st, OFF.stores);
     };
@@ -661,16 +775,19 @@ export function createJit(instance, opts = {}) {
       op(W.add64);
       op(W.le_u64);
       op(W.if, VOID);
-      get(L.CYC);
-      c64(idx + 1);
-      op(W.add64);
-      set(L.CYC);
-      c32(d.pc + (isWide(d.op) ? 4 : 2));
-      set(L.P);
-      c32(1);
-      set(L.EARLY);
-      op(W.br, depth - 1);
+      leave(idx, () => c32(pc32(d.pc + (isWide(d.op) ? 4 : 2))));
       op(W.end);
+    };
+    const calls = (d, idx) => idx === 0 || reaches.has(d.pc);
+    const away = (d, idx) => {
+      leave(
+        idx - 1,
+        () => c32(d.pc),
+        () => {
+          c32(d.pc);
+          call(F.slow);
+        },
+      );
     };
     // load from address in A
     const load = (size, signed, d, idx) => {
@@ -695,11 +812,13 @@ export function createJit(instance, opts = {}) {
       get(L.T);
       mem(ldop, FLASH);
       op(W.else);
-      sync(d, idx);
-      get(L.A);
-      call(size === 4 ? F.rd32 : size === 2 ? F.rd16 : F.rd8);
-      if (signed) op(size === 2 ? W.ext16s : W.ext8s);
-      skipped();
+      if (calls(d, idx)) {
+        sync(d, idx);
+        get(L.A);
+        call(size === 4 ? F.rd32 : size === 2 ? F.rd16 : F.rd8);
+        if (signed) op(size === 2 ? W.ext16s : W.ext8s);
+        skipped();
+      } else away(d, idx);
       op(W.end);
       op(W.end);
     };
@@ -713,6 +832,23 @@ export function createJit(instance, opts = {}) {
       tee(L.T);
       c32(SRAM_SIZE);
       op(W.lt_u);
+      if (!calls(d, idx)) {
+        op(W.eqz);
+        op(W.if, VOID);
+        away(d, idx);
+        op(W.end);
+        get(L.T);
+        c32(CODE_SHIFT);
+        op(W.shr_u);
+        mem(W.ld8u, CODE_PAGE);
+        op(W.if, VOID);
+        away(d, idx);
+        op(W.end);
+        get(L.T);
+        get(L.V);
+        mem(stop, SRAM);
+        return;
+      }
       op(W.if, VOID);
       get(L.T);
       get(L.V);
@@ -881,6 +1017,32 @@ export function createJit(instance, opts = {}) {
       tee(L.T);
       c32(SRAM_SIZE - 4 * n);
       op(W.le_u);
+      if (!calls(d, idx)) {
+        op(W.eqz);
+        op(W.if, VOID);
+        away(d, idx);
+        op(W.end);
+        get(L.T);
+        c32(CODE_SHIFT);
+        op(W.shr_u);
+        mem(W.ld8u, CODE_PAGE);
+        get(L.T);
+        c32(4 * n - 1);
+        op(W.add);
+        c32(CODE_SHIFT);
+        op(W.shr_u);
+        mem(W.ld8u, CODE_PAGE);
+        op(W.or);
+        op(W.if, VOID);
+        away(d, idx);
+        op(W.end);
+        regs.forEach((rr, k) => {
+          get(L.T);
+          get(R(rr));
+          mem(W.st, SRAM + 4 * k);
+        });
+        return;
+      }
       op(W.if, VOID);
       regs.forEach((rr, k) => {
         get(L.T);
@@ -933,6 +1095,11 @@ export function createJit(instance, opts = {}) {
         set(l);
       });
       op(W.else);
+      if (!calls(d, idx)) {
+        away(d, idx);
+        op(W.end);
+        return;
+      }
       sync(d, idx);
       dsts.forEach((l, k) => {
         get(L.A);
@@ -945,13 +1112,50 @@ export function createJit(instance, opts = {}) {
       op(W.end);
     };
 
-    // the body, in a block an early exit branches out of
-    op(W.block, VOID);
     if (isLoop) op(W.loop, VOID);
     let exit = null; // how the block leaves: { kind, ... }
+    let within = 0; // how many more instructions a branch may have skipped
     list.forEach((d, idx) => {
       slow = false;
+      if (d.skips) {
+        // The few instructions it skips when taken, in an `if`: what they touch is loaded before, for either way.
+        loadFor(usage(d));
+        for (const s of list.slice(idx + 1, idx + 1 + d.skips)) {
+          const u = usage(s);
+          loadFor(u);
+          for (const k of [...u.wr, ...u.flagsWr]) load1(k);
+        }
+        cond(d.a);
+        set(L.P);
+        over(idx, () => {
+          c32(pc32(d.imm));
+          c32(pc32(d.pc + 2));
+          get(L.P);
+          op(0x1b);
+        });
+        get(L.P);
+        op(W.if, VOID);
+        // skipped: they take no time
+        get(L.CYC);
+        c64(-d.skips);
+        op(W.add64);
+        set(L.CYC);
+        op(W.else);
+        within = d.skips;
+        return;
+      }
+      const u = usage(d);
+      loadFor(u);
       instr(d, idx);
+      wrote(u);
+      if (within) {
+        if (!--within) op(W.end);
+        return;
+      }
+      if (d.follow !== undefined) {
+        goOn(d, idx);
+        return;
+      }
       // once the instruction is complete: if its call into the peripherals cut the run
       // short, leave the block here
       if (slow && !exit) {
@@ -960,9 +1164,95 @@ export function createJit(instance, opts = {}) {
         c32(0);
         set(L.LV);
         early(d, idx);
+        if (isTrace) limit();
         op(W.end);
       }
     });
+    // Back to the core after instruction `idx`, to go on at the pc `emitPc` gives; or if there's none, where BX would
+    // with P.
+    function leave(idx, emitPc, note) {
+      writeBack();
+      tellStores();
+      get(L.c);
+      get(L.CYC);
+      c64(idx + 1);
+      op(W.add64);
+      mem(W.st64, OFF.cycles);
+      if (emitPc) {
+        get(L.c);
+        emitPc();
+        mem(W.st, OFF.pc);
+      } else interwork();
+      if (note) note();
+      op(W.return);
+    }
+    // on to the address in P, as BX goes: EXC_RETURN values go through the core's exception return
+    function interwork() {
+      get(L.P);
+      c32(28);
+      op(W.shr_u);
+      c32(15);
+      op(W.eq);
+      op(W.if, VOID);
+      get(L.c);
+      get(L.P);
+      call(F.bx);
+      op(W.else);
+      get(L.c);
+      get(L.P);
+      c32(~1);
+      op(W.and);
+      mem(W.st, OFF.pc);
+      op(W.end);
+    }
+    // From a block of a trace into the next: out instead if it goes another way, or the turn is over.
+    function goOn(d, idx) {
+      const by = () => {
+        c32(0);
+        c32(d.pc);
+        mem(W.st, LEFT_AT);
+      };
+      const how = exit ?? { kind: 'const', pc: d.follow };
+      exit = null;
+      if (slow) {
+        c32(0);
+        set(L.LV);
+        limit();
+      }
+      if (how.kind === 'cond') {
+        const onTaken = how.taken === d.follow;
+        if (how.taken !== how.fall) {
+          cond(how.cc);
+          if (onTaken) op(W.eqz);
+          op(W.if, VOID);
+          leave(idx, () => c32(pc32(onTaken ? how.fall : how.taken)), by);
+          op(W.end);
+        }
+      } else if (how.kind === 'interwork') {
+        get(L.P);
+        c32(d.follow | 1);
+        op(W.ne);
+        op(W.if, VOID);
+        get(L.c);
+        c32(pc32(d.pc + 2));
+        mem(W.st, OFF.pc);
+        leave(idx, null, by);
+        op(W.end);
+      }
+      over(idx, () => c32(pc32(d.follow)));
+    }
+    // out if the turn is over after instruction `idx`
+    function over(idx, emitPc) {
+      get(L.CYC);
+      c64(idx + 1);
+      op(W.add64);
+      get(L.LIM);
+      op(W.lt_u64);
+      op(W.eqz);
+      op(W.if, VOID);
+      leave(idx, emitPc);
+      op(W.end);
+    }
     function instr(d, idx) {
       const { a, b: bb, c } = d;
       const pc = d.pc;
@@ -1536,6 +1826,7 @@ export function createJit(instance, opts = {}) {
     }
 
     const n = list.length;
+    tellStores();
     // cycles for the whole block
     get(L.CYC);
     c64(n);
@@ -1555,15 +1846,25 @@ export function createJit(instance, opts = {}) {
         op(W.and);
       };
       if (exit.kind === 'cond') {
+        const onTaken = exit.taken === start;
         cond(exit.cc);
+        if (!onTaken) op(W.eqz);
         op(W.if, VOID);
         budget();
         op(W.br_if, 1);
         c32(start);
         set(L.P);
         op(W.else);
-        c32(exit.fall);
+        c32(onTaken ? exit.fall : exit.taken);
         set(L.P);
+        op(W.end);
+      } else if (exit.kind === 'interwork') {
+        get(L.P);
+        c32(pc32(start | 1));
+        op(W.eq);
+        op(W.if, VOID);
+        budget();
+        op(W.br_if, 1);
         op(W.end);
       } else {
         budget();
@@ -1572,40 +1873,13 @@ export function createJit(instance, opts = {}) {
         set(L.P);
       }
       op(W.end); // loop
-      exit = { kind: 'p' };
+      if (exit.kind !== 'interwork') exit = { kind: 'p' };
     }
-    op(W.end); // the body's block
     // epilogue: registers, flags, cycles back to the core
-    for (const i of wr) {
-      get(L.c);
-      get(R(i));
-      mem(W.st, OFF.r + 4 * i);
-    }
-    if (flagsWr.NZ) {
-      get(L.c);
-      get(L.NZ);
-      mem(W.st, OFF.nz);
-    }
-    if (flagsWr.CF) {
-      get(L.c);
-      get(L.CF);
-      mem(W.st, OFF.cf);
-    }
-    if (flagsWr.VF) {
-      get(L.c);
-      get(L.VF);
-      mem(W.st, OFF.vf);
-    }
+    writeBack();
     get(L.c);
     get(L.CYC);
     mem(W.st64, OFF.cycles);
-    // left early: on from the instruction after the one that stopped it
-    get(L.EARLY);
-    op(W.if, VOID);
-    get(L.c);
-    get(L.P);
-    mem(W.st, OFF.pc);
-    op(W.else);
     switch (exit.kind) {
       case 'const':
         get(L.c);
@@ -1626,33 +1900,16 @@ export function createJit(instance, opts = {}) {
         mem(W.st, OFF.pc);
         break;
       case 'interwork':
-        // EXC_RETURN values go through the core's exception return
-        get(L.P);
-        c32(28);
-        op(W.shr_u);
-        c32(15);
-        op(W.eq);
-        op(W.if, VOID);
         get(L.c);
         c32(pc32(lastPc(list) + lastLen));
         mem(W.st, OFF.pc);
-        get(L.c);
-        get(L.P);
-        call(F.bx);
-        op(W.else);
-        get(L.c);
-        get(L.P);
-        c32(~1);
-        op(W.and);
-        mem(W.st, OFF.pc);
-        op(W.end);
+        interwork();
         break;
     }
-    op(W.end); // early or not
     op(W.end);
-    // locals: 26 x i32 (1..26 after the param), i64 cycles, i64 temp
+    // locals: 26 x i32 (1..26 after the param), i64 cycles, i64 temp, i64 limit
     const fn = [];
-    const decls = [2, 26, I32, 2, I64];
+    const decls = [2, 26, I32, 3, I64];
     append(fn, decls);
     append(fn, b);
     const sized = [];
@@ -1690,6 +1947,7 @@ export function createJit(instance, opts = {}) {
       ['inval', T_BLOCK],
       ['bx', T_WR],
       ['sev', T_VOID],
+      ['slow', T_BLOCK],
     ];
     for (const [name, t] of fimp) {
       str(imp, 'e');
@@ -1720,8 +1978,112 @@ export function createJit(instance, opts = {}) {
     return new Uint8Array(out);
   }
 
+  const traced = new Map(); // each trace, by its first pc
+  let undone = 0;
+  // How far the table is in use: what's ours in it is given up at a power-on reset.
+  const ours = table.length;
+  let used = ours,
+    fresh = 0;
+  const installed = new Map(); // each block's own function, by its pc
+  function install(bodies) {
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(buildModule(bodies)), imports);
+    const base = used;
+    used += bodies.length;
+    if (used > table.length) table.grow(Math.max(used - table.length, 256));
+    bodies.forEach((_, i) => table.set(base + i, inst.exports['f' + i]));
+    stats.modules++;
+    return base;
+  }
+
+  // the traces the core has asked for
+  function pumpTraces() {
+    const n = x.rp_jit_trace_n();
+    if (!n) return;
+    const t0 = performance.now();
+    const reqs = new Uint32Array(x.memory.buffer, x.rp_jit_trace_buf() >>> 0, n).slice();
+    x.rp_jit_trace_clear();
+    const again = [];
+    for (const pc of reqs) {
+      const t = traced.get(pc);
+      if (t) {
+        // It mostly leaves before its end, by one branch: on along that one.
+        const next = x.rp_jit_next(t.fn) >>> 0;
+        const by = x.rp_jit_by(t.fn) >>> 0 || t.last;
+        if (!next || t.ways.get(by) === next) continue;
+        t.ways.set(by, next);
+      }
+      again.push(pc);
+    }
+    makeTraces(again);
+    stats.ms += performance.now() - t0;
+  }
+  function makeTraces(pcs) {
+    const traces = [];
+    for (const pc of pcs) {
+      const was = traced.get(pc);
+      const ways = was?.ways ?? new Map();
+      const t = scanTrace(pc, ways);
+      if (!t) continue;
+      traces.push({
+        pc,
+        ways,
+        fn: 0,
+        has: new Set(t.list.map((d) => d.pc)),
+        last: t.list[t.list.length - 1].pc,
+        tries: (was?.tries ?? 0) + 1,
+        body: genBlock(pc, t.list, t.end, t.loops),
+      });
+    }
+    if (!traces.length) return;
+    const base = install(traces.map((t) => t.body));
+    traces.forEach((t, i) => {
+      t.fn = base + i;
+      t.body = null;
+      if (!x.rp_jit_trace(t.pc, t.fn, installed.get(t.pc), t.tries < TRIES)) return;
+      for (const page of new Set([...t.has].map((pc) => pc >>> 12))) x.rp_jit_trace_through(page << 12);
+      stats.traces++;
+      traced.set(t.pc, t);
+    });
+  }
+
+  // blocks with an instruction that turned out to reach beyond RAM and flash, again
+  function pumpSlows() {
+    const n = x.rp_jit_slow_n();
+    if (!n) return;
+    const t0 = performance.now();
+    const reqs = new Uint32Array(x.memory.buffer, x.rp_jit_slow_buf() >>> 0, n).slice();
+    x.rp_jit_slow_clear();
+    const fresh = new Set();
+    for (const pc of reqs) if (!reaches.has(pc)) (fresh.add(pc), reaches.add(pc));
+    if (!fresh.size) return;
+    const blocks = [],
+      traces = [];
+    for (const pc of installed.keys()) {
+      const { list, end } = scan(pc);
+      if (list.some((d) => fresh.has(d.pc))) blocks.push({ pc, end, body: genBlock(pc, list, end) });
+    }
+    for (const [pc, t] of traced) if ([...fresh].some((q) => t.has.has(q))) traces.push(pc);
+    if (!blocks.length) return;
+    const base = install(blocks.map((b) => b.body));
+    blocks.forEach((b, i) => {
+      const was = installed.get(b.pc);
+      if (x.rp_jit_replace(b.pc, was, base + i)) installed.set(b.pc, base + i);
+    });
+    makeTraces(traces);
+    stats.ms += performance.now() - t0;
+  }
+
   // compile everything the core has queued; returns the number of new blocks
   function pump() {
+    if (fresh !== x.rp_jit_fresh()) {
+      fresh = x.rp_jit_fresh();
+      while (used > ours) table.set(--used, null);
+      for (const known of [installed, traced, failed, reaches]) known.clear();
+    }
+    // The flash under them changed.
+    if (undone !== x.rp_jit_undone()) ((undone = x.rp_jit_undone()), traced.clear());
+    pumpSlows();
+    pumpTraces();
     const n = x.rp_jit_req_n();
     if (!n) return 0;
     const t0 = performance.now();
@@ -1751,15 +2113,12 @@ export function createJit(instance, opts = {}) {
       blocks.push({ pc, end, body: genBlock(pc, list, end) });
     }
     if (!blocks.length) return 0;
-    const mod = new WebAssembly.Module(buildModule(blocks.map((b) => b.body)));
-    const inst = new WebAssembly.Instance(mod, imports);
-    const base = table.grow(blocks.length);
+    const base = install(blocks.map((b) => b.body));
     blocks.forEach((blk, i) => {
-      table.set(base + i, inst.exports['f' + i]);
       x.rp_jit_install(blk.pc, base + i, blk.end);
+      installed.set(blk.pc, base + i);
     });
     stats.blocks += blocks.length;
-    stats.modules++;
     stats.ms += performance.now() - t0;
     return blocks.length;
   }

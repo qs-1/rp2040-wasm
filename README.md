@@ -5,19 +5,19 @@ peripherals, the flash, and a USB host that opens a CDC device's serial port. It
 MicroPython and a port of Doom among them.
 
 - **Fast.** On one CPU-bound loop in SRAM (`npm run bench`, Node 24) it runs about 125 MIPS interpreted and
-  800 MIPS with the JIT (`src/jit.mjs`, which compiles hot Thumb blocks to WebAssembly). rp2040js runs the same
+  800 MIPS with the JIT (`src/jit.mjs`, which compiles hot Thumb code to WebAssembly). rp2040js runs the same
   loop at 20 MIPS. A real RP2040 core at 125 MHz runs up to 125 MIPS. Real code gains less from the JIT: MicroPython
-  in a busy Python loop (`npm run bench:micropython`) runs at about 0.6× real time interpreted and 1.35× with the
+  in a busy Python loop (`npm run bench:micropython`) runs at about 0.6× real time interpreted and 2.2× with the
   JIT, counting exactly the same number of loops either way. On rp2040js the same loop runs at 0.15× real time, and
-  does 6 to 14 times fewer loops a second. A program waiting on a timer or an interrupt costs almost nothing: MicroPython idle at
+  does 7 to 25 times fewer loops a second. A program waiting on a timer or an interrupt costs almost nothing: MicroPython idle at
   its prompt runs thousands of times faster than real time.
 - **Timed.** Peripherals run on a scheduler counted in clk_sys cycles: the clock tree, PLLs and dividers, the timer,
   UART, SPI and I2C (controller and target), PWM, ADC, PIO, DMA, USB and the RTC. The SIO's divider and
   interpolators are there too.
 - **Checked.** rp2040js's CPU, SIO and PIO tests run unchanged against it, and its other peripheral tests run
-  rewritten for it. Where the two disagree the RP2040 datasheet decides (see Tests below). What the core does to go faster (skipping the
-  rounds of loops that only wait, working out SPI words when they're looked at) is tested to change nothing a
-  program or a circuit could see.
+  rewritten for it. Where the two disagree the RP2040 datasheet decides (see Tests below). What the core does to go
+  faster (skipping the rounds of loops that only wait, working out SPI words when they're looked at) is tested to
+  change nothing a program or a circuit could see.
 
 ## Use
 
@@ -73,6 +73,7 @@ its own licence (NOTICE.md). `create()` loads both from beside the package. With
 | `reset()` | Power-on reset. |
 | `run(us)`, `runCycles(n)` | Runs the chip on, by its own time or by clk_sys cycles. |
 | `timeUs`, `cycles`, `clockHz` | The chip's clock. |
+| `cpuSpeed` | 1 is the chip. At 0.5 the cores get through half as much, while the clock, the timers and the peripherals keep their time: for a host that can't keep up with a heavy program but should run it by the real clock. |
 | `pins` | `{ out, oe, in, pullUp, pullDown }`: one bitmask each, bit n for GPIO n. |
 | `drive(mask, levels)` | Pins the host drives. |
 | `connect(device)`, `at(timeUs, fn)`, `wires` | Devices on the pins: what each drives, its pull-ups, the pins it must answer on, and callbacks at chip times. The wires resolve as they do on a board: a low wins, and a pin nothing drives follows its pulls. |
@@ -94,8 +95,8 @@ it matches `dist/bootrom-b2.bin`.
 
 ## Tests
 
-`npm test` (`npm run test:jit` runs every single step as a compiled block), `npm run fuzz` (compiled blocks
-against the interpreter on random Thumb code) and `npm run typecheck`.
+`npm test` (`npm run test:jit` runs every single step as a compiled block), `npm run fuzz` (compiled code
+against the interpreter, on random Thumb blocks and whole random programs) and `npm run typecheck`.
 
 - `tests/rp2040js/`: rp2040js's tests at v1.4.3, fetched by `sync.mjs`. The instruction, SIO and PIO specs run
   as written, through `driver.ts`. The core, timer, PWM, DMA, clocks and UART specs are rewritten in

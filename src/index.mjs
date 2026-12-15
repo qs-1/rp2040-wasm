@@ -62,6 +62,7 @@ export class RP2040 {
     this.exports = instance.exports;
     this.onChange = null;
     this.typed = [];
+    this.speed = 1;
     /** Devices on the pins (connect), the host's own drive and watch, and what the pins were last resolved to. */
     this.links = new Set();
     this.own = { mask: 0, levels: 0, watch: 0, stop: 0 };
@@ -129,6 +130,19 @@ export class RP2040 {
   /** clk_sys now, Hz: the boot ROM starts on the ring oscillator, the SDK moves it to 125 MHz. */
   get clockHz() {
     return this.exports.rp_clk_sys() >>> 0;
+  }
+
+  /**
+   * How fast the cores get through their instructions, as a share of what the chip does: 1 is the chip. Below it the
+   * clock, the timers and the peripherals keep their time and only the program does less, so a host that can't keep
+   * up with the whole chip can still run it by the real clock.
+   */
+  get cpuSpeed() {
+    return this.speed;
+  }
+  set cpuSpeed(speed) {
+    this.speed = Math.min(1, Math.max(1 / 64, speed));
+    this.exports.rp_slow(Math.round(256 / this.speed) - 256);
   }
 
   /** Runs the chip on by `us` of its time, handing each change it makes to onChange and the devices. */
@@ -429,7 +443,8 @@ export class RP2040 {
         const a = w[r + 6];
         const b = w[r + 7];
         if (kind === 1) on?.({ kind: 'word', timeUs, tap: a & 0xff, bits: (a >> 8) & 0xff, value: b & 0xff });
-        else if (kind === 3) on?.({ kind: 'word', timeUs, tap: a & 0xff, channel: (a >> 8) & 0xff, bits: a >>> 16, value: b });
+        else if (kind === 3)
+          on?.({ kind: 'word', timeUs, tap: a & 0xff, channel: (a >> 8) & 0xff, bits: a >>> 16, value: b });
         else {
           if (kind === 2) [pu, pd] = [a, b];
           this.settle(timeUs, [w[r + 3], w[r + 4], pu, pd]);

@@ -19,6 +19,7 @@ typedef struct {
   u32 out, oe;  // what the block drives
   u64 t;        // brought up to here
   u32 dirty;    // a pin changed since the last refresh
+  u32 quiet;    // only taps follow its pins: see pio_quiet
   u32 forced;   // state machines holding a stalled instruction written to SMx_INSTR (EXEC_STALLED)
 } Pio;
 static Pio pio[2];
@@ -55,14 +56,13 @@ static void pio_drive(int n, u32 *out, u32 *oe) {
 }
 
 static void pio_set_pins(Pio *p, u32 base, u32 count, u32 v, int dirs) {
-  for (u32 i = 0; i < count; i++) {
-    u32 pin = (base + i) & 31, b = 1u << pin;
-    u32 *reg = dirs ? &p->oe : &p->out;
-    u32 was = *reg;
-    if ((v >> i) & 1) *reg |= b;
-    else *reg &= ~b;
-    if (*reg != was) p->dirty = 1;
-  }
+  if (!count) return;
+  u32 m = count > 31 ? ~0u : (1u << count) - 1;
+  v &= m;
+  if (base) m = m << base | m >> (32 - base), v = v << base | v >> (32 - base);
+  u32 *reg = dirs ? &p->oe : &p->out, was = *reg;
+  *reg = (was & ~m) | v;
+  if (*reg != was) p->dirty = 1;
 }
 
 static u32 pio_in_pins(u32 base) {
@@ -338,7 +338,8 @@ static void sm_step(Pio *p, int k, u64 t) {
   if (op != 3) sm_autopull(s);
   if (p->dirty) {
     p->dirty = 0;
-    pins_refresh_pio((int)(p - pio));
+    if (p->quiet) taps_quiet(p->out);
+    else pins_refresh_pio((int)(p - pio));
   }
   if (stall) {
     s->stalled = 1;
@@ -371,6 +372,73 @@ static u32 sm_waits_outside(Pio *p, int k) {
 // on a disabled state machine (CTRL.SM_ENABLE).
 static u32 pio_running_sms(Pio *p) { return (p->ctrl | p->forced) & 15; }
 
+// Whether nothing but I2S taps follows the pins block `n` drives, and they're all outputs: then each change goes to
+// the taps alone, and the pins are worked out again when something looks at them (pins_look).
+static u32 pio_reads(void);
+static u32 pio_quiet(int n) {
+  u32 m = sel_mask[F_PIO0 + n];
+  return m && m == tap_i2s && !(m & (seen_mask | io_irq_pins | pio_reads() | tap_serial)) &&
+         !(m & (ov_out_inv | ov_out_lo | ov_out_hi)) && (pin_oe & m) == m && (pio[n].oe & m) == m;
+}
+
+// What a state machine does between words when it only shifts them out to taps (pio_quiet), as I2S does: JMP on
+// nothing, X or Y, OUT to pins, SET X or Y, and delays, each with its side-set, one after another up to `tq_end`.
+// It does what sm_step would, and stops at the first thing it doesn't know or that could wait.
+static void sm_quick(Pio *p, int k, u64 tq_end, u32 d) {
+  Sm *s = &p->sm[k];
+  u32 pinctrl = s->pinctrl, exec = s->execctrl, shift = s->shiftctrl;
+  if (s->exec_pending || p->forced || s->stalled || exec >> 29 & 3) return;
+  u32 ss = pinctrl >> 29, dbits = 5 - (ss > 5 ? 5 : ss), dmask = (1u << dbits) - 1;
+  u32 full = (shift >> 17) & 1 ? sm_pull_thresh(s) : ~0u;  // the OSR's count that has it refilled
+  u64 tq = s->tq;
+  while (tq <= tq_end) {
+    if (s->osr_n >= full) break;
+    if (s->delay) {
+      // Nothing happens while it lasts.
+      u64 left = (tq_end - tq) / d + 1;
+      u32 n = left < s->delay ? (u32)left : s->delay;
+      s->delay -= n;
+      tq += (u64)n * d;
+      continue;
+    }
+    u32 ins = p->instr[s->pc & 31], op = ins >> 13, what = (ins >> 5) & 7, arg = ins & 31, jump = 0;
+    if (!((op == 0 && what < 6) || (op == 3 && !what) || (op == 7 && (what == 1 || what == 2)))) break;
+    when = tq >> 8;
+    if (ss) pio_set_pins(p, (pinctrl >> 10) & 31, ss, (ins >> 8 & 31) >> dbits, 0);
+    if (op == 0) {
+      switch (what) {
+        case 0: jump = 1; break;
+        case 1: jump = !s->x; break;
+        case 2: jump = s->x != 0; s->x--; break;
+        case 3: jump = !s->y; break;
+        case 4: jump = s->y != 0; s->y--; break;
+        case 5: jump = s->x != s->y; break;
+      }
+    } else if (op == 3) {
+      u32 n = arg ? arg : 32, v;
+      if ((shift >> 19) & 1) {
+        v = n == 32 ? s->osr : s->osr & ((1u << n) - 1);
+        s->osr = n == 32 ? 0 : s->osr >> n;
+      } else {
+        v = s->osr >> (32 - n);
+        s->osr = n == 32 ? 0 : s->osr << n;
+      }
+      s->osr_n = s->osr_n + n > 32 ? 32 : s->osr_n + n;
+      pio_set_pins(p, pinctrl & 31, (pinctrl >> 20) & 63, v, 0);
+      if (s->osr_n >= full) sm_autopull(s);
+    } else if (what == 1) s->x = arg;
+    else s->y = arg;
+    if (p->dirty) {
+      p->dirty = 0;
+      taps_quiet(p->out);
+    }
+    s->pc = jump ? arg : s->pc == ((exec >> 12) & 31) ? (exec >> 7) & 31 : (s->pc + 1) & 31;
+    s->delay = (ins >> 8) & dmask;
+    tq += d;
+  }
+  s->tq = tq;
+}
+
 static void pio_sync_block(int n, u64 t) {
   Pio *p = &pio[n];
   u32 en = pio_running_sms(p);
@@ -379,6 +447,30 @@ static void pio_sync_block(int n, u64 t) {
     return;
   }
   u64 tq_end = t << 8;
+  p->quiet = pio_quiet(n);
+  if (!(en & (en - 1))) {
+    // One state machine on its own.
+    int k = __builtin_ctz(en);
+    Sm *s = &p->sm[k];
+    u32 d = sm_div(s), looked = 0;
+    while (s->tq <= tq_end) {
+      if (looked && sm_waits_outside(p, k)) {
+        s->tq += ((tq_end - s->tq) / d + 1) * d;
+        break;
+      }
+      looked = 1;
+      if (p->quiet) {
+        sm_quick(p, k, tq_end, d);
+        if (s->tq > tq_end) break;
+      }
+      when = s->tq >> 8;
+      sm_step(p, k, when);
+      s->tq += d;
+    }
+    p->quiet = 0;
+    p->t = t;
+    return;
+  }
   // What a stalled state machine waits on may have changed since the last time it
   // was brought up to date, so each one looks again before time can skip ahead.
   u32 looked = 0;
@@ -413,6 +505,7 @@ static void pio_sync_block(int n, u64 t) {
     sm_step(p, k, when);
     s->tq += sm_div(s);
   }
+  p->quiet = 0;
   p->t = t;
 }
 

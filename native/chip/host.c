@@ -85,6 +85,7 @@ static void chip_reset(int power_on) {
     memset(wd_scratch, 0, sizeof wd_scratch);
     wd_reason = 0;
     memset(dflash, 0, sizeof dflash);
+    jit_forget();
   }
   memset(dsram, 0, sizeof dsram);
   memset(code_page, 0, sizeof code_page);
@@ -179,6 +180,8 @@ static u32 pio_watched(void) {
   return (sel_mask[F_PIO0] | sel_mask[F_PIO1]) & stop_mask && (pio_running_sms(&pio[0]) | pio_running_sms(&pio[1]));
 }
 
+EXPORT(rp_slow) void rp_slow(u32 by) { slowed = by; }
+
 // Runs the chip for up to `cycles` of clk_sys; it stops early where a pin the
 // circuit watches changes (rp_stopped says why). Returns the instructions run.
 EXPORT(rp_run) u32 rp_run(u32 cycles) {
@@ -202,14 +205,15 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
     if (stop_flags) break;
     u64 end = target;
     // With both cores asleep nothing happens till the next event: no need to take turns.
-    int awake = 0;
+    u64 awake = ~0ull;  // when the first of the cores that are awake goes on
     for (int i = 0; i < 2; i++) {
       Core *c = &cores[i];
       if (c->state == SLEEP_WFI || c->state == SLEEP_WFE) wake_check(c);
-      if (c->state == RUN) awake = 1;
+      if (c->state == RUN && c->cycles < awake) awake = slowed && c->cycles > now ? c->cycles : now;
     }
-    u64 q = pio_watched() ? QUANTUM_PIO : awake ? QUANTUM : ~0ull >> 1;
-    if (now + q < end) end = now + q;
+    if (pio_watched()) awake = now + QUANTUM_PIO;
+    else if (awake != ~0ull) awake += QUANTUM;
+    if (awake < end) end = awake;
     if (ev_first < end) end = ev_first;
     for (int i = 0; i < 2; i++) {
       u64 st = systick_next(&cores[i]);
@@ -314,6 +318,12 @@ static u64 read_stable_until(u32 a, u64 t) {
     case 0x4003c000u:  // SPI0
     case 0x40040000u:  // SPI1
       return dma_touches(base, 0x4000) ? t : spi_at[base == 0x40040000u];
+    case 0x50000000u: {  // a DMA channel's CTRL, while it's busy with a block that makes its requests at events
+      u32 f = r & 0x3c, i = r >> 6, treq = i < DMA_CH ? (dch[i].ctrl >> 15) & 0x3f : 0;
+      if (i >= DMA_CH || !((dma_on >> i) & 1) || (f != 0x0c && f != 0x10 && f != 0x20 && f != 0x30)) return t;
+      if (dma_touches(0x50000000u, 0x1000) || !((treq >= 16 && treq < 24) || (treq >= 32 && treq < 36))) return t;
+      return dma_dreq(treq) ? t : ever;
+    }
     case 0x50100000u:  // USB DPRAM: the controller writes it at its events
       return a < 0x50101000u && !dma_touches(0x50100000u, 0x1000) ? ever : t;
   }
@@ -385,6 +395,7 @@ static void idle_seen(Core *c, u32 a, u32 v) {
     u64 left = until - 1 - t;
     u64 turns = left >> 32 || period >> 32 ? left / period : (u32)left / (u32)period;
     c->skip += turns * period;
+    c->idled += turns * period;
     t += turns * period;
   }
   c->idle_t = t;
