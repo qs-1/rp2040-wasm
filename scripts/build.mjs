@@ -41,6 +41,8 @@ const args = [
   '-mbulk-memory',
   '-Wall',
   '-Wno-unused-function',
+  '-g0',
+  '-Wl,--strip-debug',
   '-Wl,--no-entry',
   '-Wl,--export-memory',
   '-Wl,--export-table',
