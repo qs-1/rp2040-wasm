@@ -248,10 +248,13 @@ static u32 host_ep0_size = 8;
 static Ctrl host_ctrl;
 static u8 host_cfg[512];
 static u32 host_cfg_len;
-static u32 cdc_comm_if = ~0u, cdc_in_ep, cdc_out_ep, cdc_in_size = 64, cdc_out_size = 64;
+static u32 cdc_comm_if = ~0u, cdc_note_ep, cdc_in_ep, cdc_out_ep, cdc_in_size = 64, cdc_out_size = 64;
 static u32 host_toggle_in, host_toggle_out;
 
 static u64 ms_cycles(u32 ms) { return (u64)ms * hz_eff() / 1000; }
+// How long a transaction carrying `n` bytes takes on the wire: they, and 13 more for the token, the handshake and
+// the gaps, at 12 Mbit/s. The host does each one at its end.
+static u64 wire_cycles(u32 n) { return (u64)(n + 13) * hz_eff() * 2 / 3000000; }
 
 static u32 host_frame(void) {
   u64 t = access_cycles();
@@ -276,7 +279,7 @@ static void host_device_changed(void) {
     host_state = H_OFF;
     usb_conn_changed = 1;
     cdc_comm_if = ~0u;
-    cdc_in_ep = cdc_out_ep = 0;
+    cdc_note_ep = cdc_in_ep = cdc_out_ep = 0;
     ev_set(EV_USB, (usb_inte & (1u << 17)) ? t + ms_cycles(1) : ~0ull);
   }
   update_irqs();
@@ -284,7 +287,7 @@ static void host_device_changed(void) {
 
 static void host_poke(void) {
   if (host_state == H_CTRL || host_state == H_READY) {
-    u64 t = access_cycles() + hz_eff() / 1000000;  // a microsecond for the bus to turn round
+    u64 t = access_cycles() + wire_cycles(0);
     if (t < host_next) host_at(t);
   }
 }
@@ -350,7 +353,7 @@ static int ctrl_run(void) {
 
 static void host_parse_cfg(void) {
   cdc_comm_if = ~0u;
-  cdc_in_ep = cdc_out_ep = 0;
+  cdc_note_ep = cdc_in_ep = cdc_out_ep = 0;
   u32 cur_class = 0, cur_if = 0;
   for (u32 i = 0; i + 1 < host_cfg_len;) {
     u32 len = host_cfg[i], type = host_cfg[i + 1];
@@ -359,6 +362,8 @@ static void host_parse_cfg(void) {
       cur_if = host_cfg[i + 2];
       cur_class = host_cfg[i + 5];
       if (cur_class == 2 && cdc_comm_if == ~0u) cdc_comm_if = cur_if;
+    } else if (type == 5 && len >= 7 && cur_class == 2 && cur_if == cdc_comm_if) {
+      if (host_cfg[i + 2] & 0x80) cdc_note_ep = host_cfg[i + 2] & 15;
     } else if (type == 5 && len >= 7 && cur_class == 0x0a) {
       u32 ep = host_cfg[i + 2], attr = host_cfg[i + 3], size = host_cfg[i + 4] | host_cfg[i + 5] << 8;
       if ((attr & 3) == 2) {
@@ -433,27 +438,29 @@ static void host_next_step(void) {
   }
 }
 
-// Moves serial data each way, as much as the device takes or gives at once.
-static int host_bulk(void) {
+// Moves serial data each way, a packet at most; returns how long they took on the wire, or 0 if there were none.
+static u64 host_bulk(void) {
   if (host_step != S_DONE || !cdc_in_ep) return 0;
-  int moved = 0;
+  u64 took = 0;
   u8 buf[64];
-  for (int k = 0; k < 16; k++) {
-    u32 n = 0;
-    if (device_transfer(host_addr, cdc_in_ep, 1, buf, &n) != TX_ACK) break;
+  u32 n = 0;
+  // The port's notifications (carrier and the like) are read, and not looked at.
+  if (cdc_note_ep && device_transfer(host_addr, cdc_note_ep, 1, buf, &n) == TX_ACK) took += wire_cycles(n);
+  if (device_transfer(host_addr, cdc_in_ep, 1, buf, &n) == TX_ACK) {
     for (u32 i = 0; i < n && ser_out_n < SER_CAP; i++) ser_out[ser_out_n++] = buf[i];
-    moved = 1;
+    took += wire_cycles(n);
   }
-  for (int k = 0; k < 16 && ser_in_n && cdc_out_ep; k++) {
-    u32 n = ser_in_n < cdc_out_size ? ser_in_n : cdc_out_size;
+  if (ser_in_n && cdc_out_ep) {
+    n = ser_in_n < cdc_out_size ? ser_in_n : cdc_out_size;
     if (n > 64) n = 64;
     for (u32 i = 0; i < n; i++) buf[i] = ser_in[(ser_in_h + i) % SER_CAP];
-    if (device_transfer(host_addr, cdc_out_ep, 0, buf, &n) != TX_ACK) break;
-    ser_in_h = (ser_in_h + n) % SER_CAP;
-    ser_in_n -= n;
-    moved = 1;
+    if (device_transfer(host_addr, cdc_out_ep, 0, buf, &n) == TX_ACK) {
+      ser_in_h = (ser_in_h + n) % SER_CAP;
+      ser_in_n -= n;
+      took += wire_cycles(n);
+    }
   }
-  return moved;
+  return took;
 }
 
 static void usb_event(u64 t) {
@@ -484,13 +491,11 @@ static void usb_event(u64 t) {
       host_step = S_DEV8;
       ctrl_start(0x80, 6, 0x0100, 0, 8, 0);
       update_irqs();
-      next = t + hz_eff() / 1000000;
+      next = t + wire_cycles(8);
       break;
     case H_CTRL:
-      for (int k = 0; k < 8 && host_state == H_CTRL; k++)
-        if (!ctrl_run()) break;
-      if (host_state == H_CTRL) next = t + ms_cycles(1);  // NAKed: try again next frame, or sooner if poked
-      else next = t + hz_eff() / 1000000;
+      // NAKed, it tries again in the next frame, or sooner if poked.
+      next = t + (ctrl_run() ? wire_cycles(host_ep0_size) : ms_cycles(1));
       break;
     case H_READY:
       if (host_wait > t) {
@@ -500,11 +505,12 @@ static void usb_event(u64 t) {
       host_wait = 0;
       if (host_step == S_DEV) {
         ctrl_start(0x80, 6, 0x0100, 0, 18, 0);
-        next = t + hz_eff() / 1000000;
+        next = t + wire_cycles(8);
         break;
       }
-      if (host_bulk()) next = t + ms_cycles(1) / 16;
-      else if (ser_in_n || cdc_in_ep) next = t + ms_cycles(1);
+      next = host_bulk();
+      if (next) next += t;
+      else next = cdc_in_ep ? t + ms_cycles(1) : ~0ull;
       break;
   }
   if (host_state > H_RESET && (usb_inte & (1u << 17)) && host_sof_at < next) next = host_sof_at;

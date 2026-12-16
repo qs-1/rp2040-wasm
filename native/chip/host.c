@@ -237,9 +237,8 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
       prof_pc[prof_n++ & 0xffff] = cores[0].state == RUN ? cores[0].pc : 0;
       prof_pc[prof_n++ & 0xffff] = cores[1].state == RUN ? cores[1].pc | 1 : 1;
     }
-    u64 prev = now;
     now = slice_end;
-    for (int i = 0; i < 2; i++) systick_advance(&cores[i], now - prev);
+    for (int i = 0; i < 2; i++) systick_upto(&cores[i], now);
     if (now - time_base_cycles > 0x100000000ull) rebase_time(now);
   }
   // Everything due by now has happened, and PIO is caught up.
@@ -283,7 +282,7 @@ static u64 read_stable_until(u32 a, u64 t) {
   switch (a >> 28) {
     case 0x0: return ever;
     case 0x1:  // the flash's controller is busy till its last frame is out
-      return (a >> 24) == 0x18 && t < ssi_busy_until ? ssi_busy_until : ever;
+      return (a >> 24) != 0x18 ? ever : ssi_left ? t : t < ssi_busy_until ? ssi_busy_until : ever;
     case 0x2: return ever;  // what DMA writes to RAM is ruled out in idle_seen
     case 0xd: {
       u32 off = a & 0xfff;
@@ -460,6 +459,7 @@ EXPORT(rp_pins_ext) void rp_pins_ext(u32 mask) {
 EXPORT(rp_pins_seen) void rp_pins_seen(u32 seen, u32 stop) {
   seen_mask = (seen | stop) & PIN_MASK;
   stop_mask = stop & PIN_MASK;
+  pwm_followed();
 }
 // Tap `i` reads a bus off pins clk, dat and sel (31: none); mode 0 takes it off.
 EXPORT(rp_tap) void rp_tap(int i, u32 mode, u32 clk, u32 dat, u32 sel) {

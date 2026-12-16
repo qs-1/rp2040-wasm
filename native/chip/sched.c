@@ -22,6 +22,8 @@ static void adc_event(u64 t);
 static void dma_event(u64 t);
 static void usb_event(u64 t);
 static void pio_sync(u64 t);
+static void pwm_followed(void);
+static u32 pwm_any_on(void);
 
 static void ev_refirst(void) {
   u64 m = ~0ull;
@@ -34,13 +36,18 @@ static void ev_refirst(void) {
 static Core *ev_core;
 static Core *serving(void) { return cur ? cur : ev_core; }
 
-static void ev_set(int e, u64 t) {
-  ev_at[e] = t;
-  ev_refirst();
+// Something is due at `t`: the cores stop there.
+static void cut_slice(u64 t) {
   if (t < slice_end) slice_end = t;
   // The core making the access stops there too, if it hasn't got that far yet.
   Core *c = serving();
   if (c && t < c->limit) c->limit = t > c->cycles ? t : c->cycles;
+}
+
+static void ev_set(int e, u64 t) {
+  ev_at[e] = t;
+  ev_refirst();
+  cut_slice(t);
 }
 
 static int in_events;
@@ -252,9 +259,9 @@ static void inputs_refresh(void) {
   if (io_irq_of(0) != io_irq_line[0] || io_irq_of(1) != io_irq_line[1]) update_irqs();
 }
 
-// Before the pins are looked at: where SPI words have them now.
+// Before the pins are looked at: where SPI words and PWM have them now.
 static void pins_look(void) {
-  if (spi_stale || spi_moving()) pins_refresh();
+  if (spi_stale || spi_moving() || (sel_mask[F_PWM] && pwm_any_on())) pins_refresh();
 }
 
 static u32 gpio_in(void) {
@@ -457,6 +464,7 @@ static void io_write(u32 r, u32 v) {
     io_masks();
     pins_refresh();
     inputs_refresh();
+    pwm_followed();
     return;
   }
   if (r < 0x100) {
@@ -471,6 +479,7 @@ static void io_write(u32 r, u32 v) {
     for (int p = 0; p < NPINS; p++)
       for (int b = 0; b < 3; b++)
         if ((io_inte[b][p >> 3] >> ((p & 7) * 4)) & 15) io_irq_pins |= 1u << p;
+    pwm_followed();
   }
   update_irqs();
 }
@@ -543,6 +552,10 @@ static u32 aux_hz(u32 sel, const u32 *srcs, u32 n) { return sel < n ? srcs[sel] 
 static void uart_clocks(void);
 static void clock_changed(void);
 
+// CLK_SYS_RESUS: clk_sys is being run from clk_ref, and its interrupt.
+static u32 clk_resussed, clk_resus_intr;
+static u32 clk_ints(void) { return ((clk_resus_intr & clk_reg(0xbc)) | clk_reg(0xc0)) & 1; }
+
 static void clocks_update(void) {
   u32 psys = pll_hz(0x28000), pusb = pll_hz(0x2c000);
   u32 ref_ctrl = clk_reg(0x30), sys_ctrl = clk_reg(0x3c);
@@ -552,6 +565,12 @@ static void clocks_update(void) {
   u32 sys_aux[] = {psys, pusb, ROSC_HZ, XOSC_HZ, 0, 0};
   u32 sys = (sys_ctrl & 1) ? aux_hz((sys_ctrl >> 5) & 7, sys_aux, 6) : ref;
   sys = div_frac(sys, clk_reg(0x40));
+  // With its source stopped, clk_sys stops; if it's to be resuscitated, it goes on from clk_ref till that's cleared.
+  if (!sys && (clk_reg(0x78) & 0x100) && !clk_resussed) {
+    clk_resussed = clk_resus_intr = 1;
+    update_irqs();
+  }
+  if (clk_resussed) sys = ref;
   if (!sys) sys = ROSC_HZ;
   u32 peri_aux[] = {sys, psys, pusb, ROSC_HZ, XOSC_HZ, 0, 0};
   u32 pc = clk_reg(0x48);
@@ -587,7 +606,9 @@ static u32 clocks_read(u32 r) {
   if (r == 0x44) return 1u << (clk_reg(0x3c) & 1);
   if (r < 0x78 && r % 12 == 8) return 1;
   if (r == 0x98) return 0x11;  // FC0: done, passed
-  if (r == 0x7c) return 0;
+  if (r == 0x7c) return clk_resussed;
+  if (r == 0xb8) return clk_resus_intr;
+  if (r == 0xc4) return clk_ints();
   return clk_reg(r);
 }
 
@@ -610,16 +631,22 @@ static void clocks_write(u32 r, u32 v) {
     }
     apb[(0x08000 + 0x9c) >> 2] = (hz / 1000) << 5;
   }
+  // CLEAR, and FRCE.
+  if (r == 0x78 && (v & 0x10000)) clk_resussed = clk_resus_intr = 0;
+  if (r == 0x78 && (v & 0x1000)) clk_resussed = clk_resus_intr = 1;
   clocks_update();
+  update_irqs();
 }
 
 static void clocks_reset(void) {
+  clk_resussed = clk_resus_intr = 0;
   memset(&apb[0x08000 >> 2], 0, 0x100);
   apb[(0x08000 + 0x34) >> 2] = 0x100;
   apb[(0x08000 + 0x40) >> 2] = 0x100;
   apb[(0x08000 + 0x58) >> 2] = 0x100;
   apb[(0x08000 + 0x64) >> 2] = 0x100;
   apb[(0x08000 + 0x70) >> 2] = 0x100;
+  apb[(0x08000 + 0x78) >> 2] = 0xff;
   for (u32 b = 0x28000; b <= 0x2c000; b += 0x4000) {
     apb[b >> 2] = 1;             // REFDIV 1
     apb[(b + 4) >> 2] = 0x2d;    // powered down
@@ -716,7 +743,8 @@ static u32 periph_read_raw(u32 a) {
       break;
     case 0x28000:
     case 0x2c000:
-      if (r == 0x0) return apb[off >> 2] | 0x80000000u;  // LOCK
+      // LOCK, while its oscillator is on (PD and VCOPD clear) and has something to multiply by.
+      if (r == 0x0) return apb[off >> 2] | (!(apb[(off + 4) >> 2] & 0x21) && apb[(off + 8) >> 2] ? 1u << 31 : 0);
       break;
     case 0x34000: return uart_read(0, r);
     case 0x38000: return uart_read(1, r);
@@ -871,6 +899,7 @@ static void update_irqs(void) {
   if (pio_irq(1, 1)) l |= 1u << 10;
   if (dma_irq(0)) l |= 1u << 11;
   if (dma_irq(1)) l |= 1u << 12;
+  if (clk_ints()) l |= 1u << 17;
   if (spi_irq(0)) l |= 1u << 18;
   if (spi_irq(1)) l |= 1u << 19;
   if (uart_irq(0)) l |= 1u << 20;

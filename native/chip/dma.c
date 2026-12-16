@@ -59,6 +59,8 @@ static int dma_dreq(u32 treq) {
     }
     case 36: return (adc_fcs & 8) && adc_fn > 0;
     case 37: return xip_stream_ctr > 0;
+    case 38: return (SSI_REG(0x4c) >> 1) & 1;
+    case 39: ssi_fill(dma_t); return (SSI_REG(0x4c) & 1) && ssi_rx_n;
     case 0x3f: return 1;
   }
   if (treq >= 24 && treq < 32) return pwm[treq - 24].dreq > 0;
@@ -238,6 +240,22 @@ static void dma_move(int i) {
   if (--c->count == 0) dma_finish(i);
 }
 
+// When the next request that comes by the clock does, after now: a pacing timer's, or the flash controller's next word.
+static u64 dma_due(void) {
+  u64 first = ~0ull;
+  EACH_BUSY(i) {
+    u32 treq = (dch[i].ctrl >> 15) & 0x3f;
+    u64 at = ~0ull;
+    if (!(dch[i].ctrl & 1)) continue;
+    if (treq >= 0x3b && treq <= 0x3e) {
+      double due = dma_timer_due[treq - 0x3b];
+      if (due < 9e18) at = (u64)due + (due > (double)(u64)due);
+    } else if (treq == 39 && ssi_left && (SSI_REG(0x4c) & 1)) at = ssi_next;
+    if (at > dma_t && at < first) first = at;
+  }
+  return first;
+}
+
 // Moves everything that could have moved by cycle `t`, one transfer a cycle.
 static void dma_catchup(u64 t) {
   if (dma_active) return;
@@ -257,6 +275,12 @@ static void dma_catchup(u64 t) {
     spi_upto(dma_t);
     int pick = dma_pick();
     if (pick < 0) {
+      // A request that comes at its own time, with nothing else to say so, may have come since.
+      u64 due = dma_due();
+      if (due <= t) {
+        dma_t = due;
+        continue;
+      }
       dma_idle = 1;
       break;
     }
@@ -273,16 +297,10 @@ static void dma_catchup(u64 t) {
     Dch *c = &dch[i];
     if (!(c->ctrl & 1)) continue;
     u32 treq = (c->ctrl >> 15) & 0x3f;
-    u64 at = ~0ull;
-    if (treq >= 0x3b && treq <= 0x3e) {
-      double due = dma_timer_due[treq - 0x3b];
-      at = due > (double)t ? (u64)due + 1 : t + 1;
-      if (at < t + DMA_BATCH && dma_dreq(treq)) at = t + DMA_BATCH;
-    } else if (dma_dreq(treq)) {
-      at = t + DMA_BATCH;
-    }
-    if (at < next) next = at;
+    if (dma_dreq(treq) && t + DMA_BATCH < next) next = t + DMA_BATCH;
   }
+  u64 due = dma_due();
+  if (due < next) next = due > t ? due : t + 1;
   ev_set(EV_DMA, next);
   ev_core = saved_ev;
   cur = saved_cur;
@@ -392,7 +410,9 @@ static void dma_write(u32 r, u32 v) {
     if (!(c->ctrl & 1)) {
       // Disabled: it pauses where it is.
     }
-    if (trig && v) dma_trigger(i);  // a null trigger (0) starts nothing
+    // A null trigger (0) starts nothing, but with IRQ_QUIET it interrupts: the end of a chain (2.5.2.3).
+    if (trig && v) dma_trigger(i);
+    else if (trig && (c->ctrl & (1u << 21))) dma_intr |= 1u << i;
   } else {
     switch (r) {
       case 0x400: case 0x40c: case 0x41c: dma_intr &= ~(wr_v & 0xfff); break;

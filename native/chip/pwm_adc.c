@@ -9,7 +9,7 @@
 typedef struct {
   u32 csr, div, cc, top;     // as written
   u32 cc_live, top_live;     // in use until the next wrap
-  double k0;                 // ticks at t0
+  double k0;                 // ticks at t0; below 0 if it's past TOP (pwm_put)
   u64 t0;
   u32 gate;                  // level-gated (DIVMODE 1) and B is low: stopped
   u32 dreq;                  // wraps DMA hasn't been paced by yet
@@ -27,7 +27,7 @@ static u32 pwm_free(Pwm *p) { return ((p->csr >> 4) & 3) == 0 || (((p->csr >> 4)
 static u32 pwm_on(Pwm *p) { return p->csr & 1; }
 static u32 pwm_period(Pwm *p) {
   u32 top = p->top_live & 0xffff;
-  return (p->csr & 2) ? 2 * (top ? top : 1) : top + 1;
+  return (p->csr & 2) ? 2 * (top + 1) : top + 1;  // phase-correct, it's at TOP and at 0 twice (4.5.2.6)
 }
 
 static double pwm_k(Pwm *p, u64 t) {
@@ -36,19 +36,35 @@ static double pwm_k(Pwm *p, u64 t) {
 }
 
 static u32 pwm_ctr_of(Pwm *p, double k) {
+  if (k < 0) return (u32)(k + 65536);
   u32 per = pwm_period(p);
   u64 m = (u64)k % per;
   u32 top = p->top_live & 0xffff;
-  if ((p->csr & 2) && m > top) return (u32)(2 * top - m);
+  if ((p->csr & 2) && m > top) return (u32)(2 * top + 1 - m);
   return (u32)m;
+}
+
+// Puts the counter at `ctr`. Past TOP it never meets it, so it counts on to 0xffff and then wraps.
+static void pwm_put(Pwm *p, u32 ctr, u64 t) {
+  p->k0 = ctr > (p->top_live & 0xffff) ? (double)ctr - 65536 : ctr;
+  p->t0 = t;
+}
+
+// A slice that's stopped takes a new TOP at once, and its counter stays where it is.
+static void pwm_retop(Pwm *p, u64 t) {
+  if (p->top_live == p->top) return;
+  u32 ctr = pwm_ctr_of(p, pwm_k(p, t));
+  p->top_live = p->top;
+  pwm_put(p, ctr, t);
 }
 
 // Brings the slice's position up to `t`; if it wrapped on the way, the new values come in and it says so.
 static void pwm_rebase(Pwm *p, u64 t) {
-  p->k0 = pwm_k(p, t);
+  double k = pwm_k(p, t), per = pwm_period(p);
+  u32 wrapped = k >= per || (k >= 0 && p->k0 < 0);
+  p->k0 = k;
   p->t0 = t;
-  double per = pwm_period(p);
-  if (p->k0 < per) return;
+  if (!wrapped) return;
   p->k0 -= per * (u64)(p->k0 / per);
   p->cc_live = p->cc;
   p->top_live = p->top;
@@ -85,7 +101,7 @@ static void pwm_drive(u32 *out, u32 *oe) {
 // Whether slice `n`'s events matter, and which ticks within its count they're at.
 static u32 pwm_watched(int n) {
   u32 pins = (3u << (2 * n)) | (3u << (2 * n + 16));
-  return pins & sel_mask[F_PWM] & seen_mask;
+  return pins & sel_mask[F_PWM] & (seen_mask | io_irq_pins | pio_reads());
 }
 
 static u64 pwm_next(int n, u64 t) {
@@ -96,6 +112,15 @@ static u64 pwm_next(int n, u64 t) {
   u32 edges = pwm_watched(n);
   if (!need_wrap && !edges) return ~0ull;
   double k = pwm_k(p, t);
+  if (k < 0) {
+    // Past TOP: the compares on the way to 0xffff, and then the wrap.
+    u32 ctr = pwm_ctr_of(p, k), ca = p->cc_live & 0xffff, cb = p->cc_live >> 16, at = 65536;
+    if (edges && ca > ctr) at = ca;
+    if (edges && cb > ctr && cb < at) at = cb;
+    double dt = ((double)at - 65536 - p->k0) * pwm_tick(p);
+    u64 c = p->t0 + (u64)(dt > 0 ? dt + 0.999 : 0);
+    return c > t ? c : t + 1;
+  }
   u64 base = (u64)k - (u64)k % per, now_k = (u64)k;
   u64 best = ~0ull;
   u32 marks[5];
@@ -106,11 +131,11 @@ static u64 pwm_next(int n, u64 t) {
     if (p->csr & 2) {
       if (ca && ca <= top) {
         marks[nm++] = ca;
-        marks[nm++] = 2 * top - ca + 1;
+        marks[nm++] = 2 * top + 2 - ca;
       }
       if (cb && cb <= top) {
         marks[nm++] = cb;
-        marks[nm++] = 2 * top - cb + 1;
+        marks[nm++] = 2 * top + 2 - cb;
       }
     } else {
       if (ca && ca <= top) marks[nm++] = ca;
@@ -135,6 +160,11 @@ static void pwm_schedule(u64 t) {
     if (a < best) best = a;
   }
   ev_set(EV_PWM, best);
+}
+
+// What follows the pins may have changed: the circuit, an interrupt, a PIO program, or which pins are PWM's.
+static void pwm_followed(void) {
+  if (pwm_any_on()) pwm_schedule(access_cycles());
 }
 
 static void pwm_event(u64 t) {
@@ -212,14 +242,17 @@ static void pwm_set_csr(int n, u32 v, u64 t) {
   Pwm *p = &pwm[n];
   pwm_rebase(p, t);
   // Phase advance and retard act on a running counter (4.5.2.6); they self-clear.
-  if ((v & 1) && (v & 0x40)) p->k0 = p->k0 >= 1 ? p->k0 - 1 : p->k0 + pwm_period(p) - 1;  // PH_RET
+  if ((v & 1) && (v & 0x40)) p->k0 = p->k0 >= 1 || p->k0 < 0 ? p->k0 - 1 : p->k0 + pwm_period(p) - 1;  // PH_RET
   if ((v & 1) && (v & 0x80)) p->k0 += 1;                                                  // PH_ADV
   // Stopped, a slice takes new values at once.
   if (!(v & 1)) {
     p->cc_live = p->cc;
-    p->top_live = p->top;
+    pwm_retop(p, t);
   }
+  // Going in or out of phase-correct mode, the counter stays where it is.
+  u32 ctr = pwm_ctr_of(p, p->k0), turns = (p->csr ^ v) & 2;
   p->csr = v & 0x3f;
+  if (turns) pwm_put(p, ctr, t);
 }
 
 static void pwm_write(u32 r, u32 v) {
@@ -234,8 +267,7 @@ static void pwm_write(u32 r, u32 v) {
         p->div = v & 0xfff;
         break;
       case 0x08:
-        p->k0 = v & 0xffff;
-        p->t0 = t;
+        pwm_put(p, v & 0xffff, t);
         break;
       case 0x0c:
         p->cc = v;
@@ -243,7 +275,7 @@ static void pwm_write(u32 r, u32 v) {
         break;
       case 0x10:
         p->top = v & 0xffff;
-        if (!pwm_on(p)) p->top_live = p->top;
+        if (!pwm_on(p)) pwm_retop(p, t);
         break;
     }
   } else {
@@ -395,7 +427,7 @@ static void adc_write(u32 r, u32 v) {
   switch (r) {
     case 0x00: {
       u32 was = adc_cs;
-      adc_cs = (adc_cs & (1u << 8)) | (v & 0x1f7003);
+      adc_cs = (adc_cs & (1u << 8)) | (v & 0x1f700b);
       if (v & 4) adc_start(t);
       if ((v & 8) && !(was & 8) && adc_done_at == ~0ull) adc_start(t);
       if (!(v & 1)) {

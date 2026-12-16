@@ -111,6 +111,9 @@ static u32 ssi_rx_h, ssi_rx_n;
 // While the SSI is still shifting out what it was given, a new byte carries on the
 // same transfer; after a pause it starts a new one (the chip select went high).
 static u64 ssi_busy_until;
+// A bulk read in quad mode (the SDK's flash/ssi_dma): the frames to come, where from, and when the next is in.
+static u32 ssi_left, ssi_from;
+static u64 ssi_next, ssi_every;
 
 static u32 ssi_forced(void) { return (qspi_ctrl[1] >> 8) & 3; }  // GPIO_QSPI_SS_CTRL OUTOVER
 
@@ -124,12 +127,24 @@ static void ssi_reset(void) {
   SSI_REG(0x14) = 0;
   ssi_rx_h = ssi_rx_n = 0;
   ssi_busy_until = 0;
+  ssi_left = 0;
   fl_n = 0;
   fl_selected = 0;
 }
 
 static void ssi_push_rx(u32 v) {
   if (ssi_rx_n < 16) ssi_rx[(ssi_rx_h + ssi_rx_n++) & 15] = v;
+}
+
+// Takes in the frames of a bulk read that have come by `t`; with the FIFO full, it waits.
+static void ssi_fill(u64 t) {
+  while (ssi_left && ssi_next <= t && ssi_rx_n < 16) {
+    // The first byte is the top one.
+    ssi_push_rx(__builtin_bswap32(ld32(flash + (ssi_from & (FLASH_SIZE - 1) & ~3u))));
+    ssi_from += 4;
+    ssi_left--;
+    ssi_next += ssi_every;
+  }
 }
 
 static void ssi_dr_write(u32 v) {
@@ -146,7 +161,18 @@ static void ssi_dr_write(u32 v) {
   if (forced != 2 && t >= ssi_busy_until) fl_end();
   ssi_busy_until = (t > ssi_busy_until ? t : ssi_busy_until) + (u64)bits * baud;
   if ((ctrlr0 >> 21) & 3) {
-    // Dual or quad framing (boot stage 2 setting up XIP): nothing the flash needs to answer.
+    u32 spi = SSI_REG(0xf4);
+    if (((ctrlr0 >> 21) & 3) == 2 && ((ctrlr0 >> 8) & 3) == 3 && bits == 32 && !((spi >> 8) & 3)) {
+      // Continuous quad reads, as XIP does them: the address and mode bits, the dummy cycles, then CTRLR1 + 1 words.
+      ssi_left = (SSI_REG(0x04) & 0xffff) + 1;
+      ssi_from = v >> 8;
+      ssi_every = 8 * baud;
+      ssi_next = t + (8 + ((spi >> 11) & 31) + 8) * baud;
+      ssi_busy_until = ssi_next + (ssi_left - 1) * ssi_every;
+      dma_kick();
+      return;
+    }
+    // Otherwise boot stage 2 setting up XIP: nothing the flash needs to answer.
     ssi_push_rx(0);
     return;
   }
@@ -158,6 +184,7 @@ static void ssi_dr_write(u32 v) {
 
 static u32 ssi_read(u32 off) {
   u64 t = access_cycles();
+  ssi_fill(t);
   switch (off) {
     case 0x20: return 0;  // TXFLR
     case 0x24: return ssi_rx_n;
@@ -186,7 +213,7 @@ static void ssi_write(u32 off, u32 v) {
   }
   if (off == 0x08 && !(v & 1)) {
     // Disabled: the FIFOs empty and the transfer ends.
-    ssi_rx_h = ssi_rx_n = 0;
+    ssi_rx_h = ssi_rx_n = ssi_left = 0;
     if (ssi_forced() != 2) fl_end();
     ssi_busy_until = 0;
   }
