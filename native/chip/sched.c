@@ -456,6 +456,7 @@ static u32 io_read(u32 r) {
 static u32 wr_v;  // the value a write named, before an atomic alias was applied
 static u32 wr_alias;
 
+static void uart_look_cts(void);
 static void io_write(u32 r, u32 v) {
   if (r < 0xf0) {
     int p = (int)(r >> 3);
@@ -464,6 +465,7 @@ static void io_write(u32 r, u32 v) {
     io_masks();
     pins_refresh();
     inputs_refresh();
+    uart_look_cts();
     pwm_followed();
     return;
   }

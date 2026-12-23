@@ -839,3 +839,93 @@ describe('SIO, the memory map and the odds and ends', () => {
     for (const [name, at, reset] of want) expect([name, c.rd(at)]).toEqual([name, reset]);
   });
 });
+
+describe('UART', () => {
+  const UART0 = 0x40034000;
+  const [DR, RSR, FR, IBRD, LCR_H, CR, IFLS, IMSC, RIS, ICR] = [0, 0x04, 0x18, 0x24, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x44].map(
+    (r) => UART0 + r,
+  );
+  const [CTSEN, RTSEN, LOOPBACK, ON] = [1 << 15, 1 << 14, 1 << 7, 0x301];
+  const [TX, RX, TIMEOUT] = [1 << 5, 1 << 4, 1 << 6];
+  /** 12 MHz and a divisor of 1: a bit is 16 cycles, a character 160. */
+  const uart = (cr: number, fifo = true) => {
+    const c = chip();
+    c.wr(0x40008030, 2);
+    c.wr(0x40008048, 0x800);
+    c.wr(IBRD, 1);
+    c.wr(LCR_H, 0x60 | (fifo ? 0x10 : 0));
+    c.wr(CR, ON | cr);
+    return c;
+  };
+
+  it('the transmit interrupt comes as the FIFO empties past its level, not because it is empty', () => {
+    const c = uart(0);
+    c.wr(IMSC, TX);
+    expect(c.rd(RIS) & TX).toBe(0); // nothing sent yet
+    for (let i = 0; i < 20; i++) c.wr(DR, 65);
+    c.run(150);
+    expect(c.rd(RIS) & TX).toBe(0); // 19 left
+    c.run(160 * 3);
+    expect(c.rd(RIS) & TX).toBe(TX); // 16
+    c.wr(ICR, TX);
+    c.run(320);
+    expect(c.rd(RIS) & TX).toBe(0); // 14: no passing the level again
+  });
+
+  it('without the FIFO it comes when the character is on its way', () => {
+    const c = uart(0, false);
+    c.wr(DR, 65);
+    expect(c.rd(RIS) & TX).toBe(TX);
+  });
+
+  it('the receive timeout comes after 32 bits of nothing, and stays till all is read', () => {
+    const c = uart(LOOPBACK);
+    c.wr(DR, 65);
+    c.wr(DR, 66);
+    c.run(320 + 32 * 16 - 40);
+    expect(c.rd(RIS) & (TIMEOUT | RX)).toBe(0);
+    c.run(80);
+    expect(c.rd(RIS) & TIMEOUT).toBe(TIMEOUT);
+    expect(c.rd(DR)).toBe(65);
+    expect(c.rd(RIS) & TIMEOUT).toBe(TIMEOUT);
+    expect(c.rd(DR)).toBe(66);
+    expect(c.rd(RIS) & TIMEOUT).toBe(0);
+    expect(c.rd(RSR)).toBe(0);
+  });
+
+  it('with CTSEN, nothing is sent till CTS is low', () => {
+    const c = uart(CTSEN);
+    c.wr(0x4001c004 + 4 * 2, 0x5a | 8); // GPIO2: pulled up
+    c.wr(0x40014004 + 8 * 2, 2); // UART0 CTS
+    expect(c.rd(FR) & 1).toBe(0);
+    c.wr(DR, 65);
+    c.run(1000);
+    expect(c.rd(FR) & 0x88).toBe(8); // BUSY, and TXFE clear
+    c.wr(0x4001c004 + 4 * 2, 0x56); // pulled down
+    c.run(200);
+    expect(c.rd(FR) & 0x89).toBe(0x81);
+    expect(c.rd(RIS) & 2).toBe(2); // the CTS interrupt
+  });
+
+  it('with RTSEN, RTS goes high once the receive FIFO is at its level', () => {
+    const c = uart(RTSEN | LOOPBACK);
+    c.wr(0x40014004 + 8 * 3, 2); // GPIO3: UART0 RTS
+    const rts = () => (c.rd(0x40014000 + 8 * 3) >> 9) & 1; // OUTTOPAD
+    c.wr(IFLS, 0); // 4 characters
+    for (let i = 0; i < 4; i++) c.wr(DR, 65);
+    c.run(160 * 3 + 80);
+    expect(rts()).toBe(0);
+    c.run(200);
+    expect(rts()).toBe(1);
+    c.rd(DR);
+    expect(rts()).toBe(0);
+  });
+
+  it('a divisor is not used till LCR_H is written', () => {
+    const c = uart(0);
+    c.wr(IBRD, 100);
+    c.wr(DR, 65);
+    c.run(170);
+    expect(c.rd(FR) & 8).toBe(0);
+  });
+});

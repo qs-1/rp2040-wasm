@@ -32,7 +32,10 @@ typedef struct {
   u32 cr, lcr, ibrd, fbrd, ifls, imsc, ris, dmacr, ilpr, rsr;
   u16 txf[32], rxf[32];
   u32 tx_h, tx_n, rx_h, rx_n;
-  double bit;  // cycles a bit takes
+  u32 rx_at, tx_at;  // whether the FIFOs are at the levels that interrupt (UARTIFLS)
+  u32 cts;           // nUARTCTS, as last seen
+  double div;        // the divisor in use: IBRD and FBRD when LCR_H was last written
+  double bit;        // cycles a bit takes
   // sending: the frame's bits, start bit first
   u32 frame, frame_bits, k, line, sending;
   u64 t0;
@@ -48,8 +51,7 @@ static u32 uart_wlen(Uart *u) { return 5 + ((u->lcr >> 5) & 3); }
 static void uart_clocks(void) {
   for (int i = 0; i < 2; i++) {
     Uart *u = &uart[i];
-    double div = u->ibrd + u->fbrd / 64.0;
-    u->bit = (div > 0 && clk_hz[CK_PERI]) ? 16.0 * div * hz_eff() / clk_hz[CK_PERI] : 1e12;
+    u->bit = (u->div > 0 && clk_hz[CK_PERI]) ? 16.0 * u->div * hz_eff() / clk_hz[CK_PERI] : 1e12;
   }
 }
 
@@ -59,14 +61,22 @@ static u32 uart_rx_level(int i) {
   return role_in(uart_role[i][1], F_UART, 1);
 }
 
+static u32 uart_rts(Uart *u) { return u->cr & 0x4000 ? !u->rx_at : (u->cr >> 11) & 1; }  // RTSEN: while there's room
+
 static void uart_flags(int i) {
   Uart *u = &uart[i];
   static const u32 thr[5] = {4, 8, 16, 24, 28};
   u32 fifo = u->lcr & 0x10;
   u32 rx_thr = fifo ? thr[((u->ifls >> 3) & 7) < 5 ? (u->ifls >> 3) & 7 : 2] : 1;
   u32 tx_thr = fifo ? thr[(u->ifls & 7) < 5 ? u->ifls & 7 : 2] : 0;
-  u32 was = uart_irq(i);
-  u->ris = (u->ris & ~0x30u) | (u->rx_n >= rx_thr ? 0x10 : 0) | (u->tx_n <= tx_thr ? 0x20 : 0);
+  u32 was = uart_irq(i), rts = uart_rts(u), rx_at = u->rx_n >= rx_thr, tx_at = u->tx_n <= tx_thr;
+  // These interrupts come as a FIFO passes its level, not for as long as it's past it: with nothing sent yet, enabling
+  // the transmit interrupt doesn't bring one (PL011's manual, UARTTXINTR).
+  if (rx_at != u->rx_at) u->ris = rx_at ? u->ris | 0x10 : u->ris & ~0x10u;
+  if (tx_at != u->tx_at) u->ris = tx_at ? u->ris | 0x20 : u->ris & ~0x20u;
+  u->rx_at = rx_at;
+  u->tx_at = tx_at;
+  if (uart_rts(u) != rts) pins_refresh();
   if (uart_irq(i) != was) update_irqs();
   if (u->dmacr) dma_kick_dreq(20 + 2 * (u32)i, 21 + 2 * (u32)i);
 }
@@ -83,9 +93,11 @@ static void uart_schedule(int i) {
   ev_set(EV_UART0 + i, t);
 }
 
+static void uart_input(int i, u64 t);
 static void uart_start_tx(int i, u64 t) {
   Uart *u = &uart[i];
   if (u->sending || !u->tx_n || !(u->cr & 1) || !(u->cr & 0x100)) return;
+  if ((u->cr & 0x8000) && u->cts) return;  // CTSEN: the other side isn't ready
   u32 d = u->txf[u->tx_h & 31];
   u->tx_h++;
   u->tx_n--;
@@ -110,6 +122,7 @@ static void uart_start_tx(int i, u64 t) {
   u->line = 0;
   pins_refresh();
   uart_flags(i);
+  if (u->cr & 0x80) uart_input(i, t);  // loopback
 }
 
 static void uart_rx_push(int i, u32 v) {
@@ -126,8 +139,26 @@ static void uart_rx_push(int i, u32 v) {
   if (v & 0x400) u->ris |= 1u << 9;
 }
 
+static u32 uart_cts_level(int i) { return role_in(uart_role[i][2], F_UART, 0); }
+
+static void uart_cts(int i, u64 t) {
+  Uart *u = &uart[i];
+  if (uart_cts_level(i) == u->cts) return;
+  u->cts ^= 1;
+  u->ris |= 2;
+  update_irqs();
+  uart_start_tx(i, t);
+  uart_schedule(i);
+}
+// The pin CTS is on may be another one now.
+static void uart_look_cts(void) {
+  uart_cts(0, access_cycles());
+  uart_cts(1, access_cycles());
+}
+
 static void uart_input(int i, u64 t) {
   Uart *u = &uart[i];
+  uart_cts(i, t);
   u32 lv = uart_rx_level(i);
   if (!lv && u->rlast && !u->receiving && (u->cr & 1) && (u->cr & 0x200)) {
     u->receiving = 1;
@@ -191,7 +222,7 @@ static void uart_drive(u32 *out, u32 *oe) {
     Uart *u = &uart[i];
     u32 tx = (u->lcr & 1) ? 0 : u->line;  // BRK holds it low
     if (tx) *out |= uart_role[i][0];
-    if (!(u->cr & 0x800)) *out |= uart_role[i][3];  // RTS is active low
+    if (!uart_rts(u)) *out |= uart_role[i][3];  // RTS is active low
     *oe |= uart_role[i][0] | uart_role[i][3];
   }
 }
@@ -203,6 +234,8 @@ static void uart_reset(int i) {
   u->ifls = 0x12;
   u->line = 1;
   u->rlast = 1;
+  u->tx_at = 1;
+  u->cts = uart_cts_level(i);
   u->rt_at = ~0ull;
   uart_clocks();
   ev_set(EV_UART0 + i, ~0ull);
@@ -219,8 +252,12 @@ static u32 uart_read(int n, u32 r) {
       u->rx_h++;
       u->rx_n--;
       took();
-      u->ris &= ~(1u << 6);
-      u->rt_at = access_cycles() + (u64)(u->bit * 32);
+      u->rsr = (u->rsr & 8) | ((v >> 8) & 7);
+      if (!u->rx_n) {
+        u->ris &= ~(1u << 6);
+        u->rt_at = ~0ull;
+        update_irqs();
+      }
       uart_flags(n);
       uart_schedule(n);
       return v;
@@ -233,7 +270,7 @@ static u32 uart_read(int n, u32 r) {
       if (u->tx_n >= uart_depth(u)) fr |= 0x20;
       if (!u->rx_n) fr |= 0x10;
       if (u->sending || u->tx_n) fr |= 0x08;
-      if (!role_in(uart_role[n][2], F_UART, 0)) fr |= 0x01;  // CTS asserted (low)
+      if (!u->cts) fr |= 0x01;  // CTS asserted (low)
       return fr;
     }
     case 0x20: return u->ilpr;
@@ -264,15 +301,19 @@ static void uart_write(int n, u32 r, u32 v) {
   switch (r) {
     case 0x00:
       if (u->tx_n < uart_depth(u)) u->txf[(u->tx_h + u->tx_n++) & 31] = (u16)(v & 0xff);
+      uart_flags(n);
       uart_start_tx(n, t);
       uart_flags(n);
       break;
     case 0x04: u->rsr = 0; break;
     case 0x20: u->ilpr = v & 0xff; break;
-    case 0x24: u->ibrd = v & 0xffff; uart_clocks(); break;
-    case 0x28: u->fbrd = v & 0x3f; uart_clocks(); break;
+    case 0x24: u->ibrd = v & 0xffff; break;
+    case 0x28: u->fbrd = v & 0x3f; break;
     case 0x2c:
+      // This write is what puts the divisor to use, too (4.2.7.1).
       u->lcr = v & 0xff;
+      u->div = u->ibrd + u->fbrd / 64.0;
+      uart_clocks();
       pins_refresh();
       uart_flags(n);
       break;
