@@ -181,6 +181,82 @@ describe('PIO (datasheet 3.5.4, FDEBUG, CTRL, SMx_INSTR)', () => {
   });
 });
 
+describe('PIO pins and FIFOs (datasheet 3.5.6, SHIFTCTRL, EXECCTRL)', () => {
+  const PADOUT = PIO + 0x3c;
+  const PINCTRL = PIO + 0xdc;
+  const [EXECCTRL1, SHIFTCTRL1, INSTR1, PINCTRL1] = [EXECCTRL, SHIFTCTRL, INSTR, PINCTRL].map((a) => a + 0x18);
+  const SET_PINS = (v: number, side = 0) => 0xe000 | (side << 12) | v;
+  const [OUT_STICKY, INLINE_OUT_EN] = [1 << 17, 1 << 18];
+  const MOV_PINS_X = 0xa001;
+
+  it('joining the FIFOs or parting them empties both (pio_sm_clear_fifos)', () => {
+    const c = chip();
+    c.wr(TXF0, 1);
+    c.wr(TXF0, 2);
+    c.wr(INSTR, PUSH_BLOCK);
+    expect(c.rd(FLEVEL) & 0xff).toBe(0x12);
+    c.wr(SHIFTCTRL | 0x1000, 1 << 31);
+    c.wr(SHIFTCTRL | 0x1000, 1 << 31);
+    expect(c.rd(FLEVEL) & 0xff).toBe(0);
+  });
+
+  it('a side-set wins over a SET to the same pin in the same instruction', () => {
+    const c = chip();
+    c.wr(PINCTRL, (1 << 29) | (2 << 26)); // side-set pin 0; SET pins 0 and 1
+    c.wr(INSTR, SET_PINS(3, 0));
+    expect(c.rd(PADOUT)).toBe(2);
+    c.wr(INSTR, SET_PINS(0, 1));
+    expect(c.rd(PADOUT)).toBe(1);
+  });
+
+  it("an OUT EXEC's own delay is ignored, and the delay of what it runs isn't (3.4.5.2)", () => {
+    const cyclesTo = (out: number, run: number) => {
+      const c = chip();
+      c.wr(SHIFTCTRL, AUTOPULL | (1 << 19));
+      c.wr(INSTR_MEM + 0, OUT_EXEC | out);
+      c.wr(INSTR_MEM + 4, SET_Y(1));
+      c.wr(INSTR_MEM + 8, 0x8000 | 0x20); // push
+      c.wr(INSTR_MEM + 12, JMP(3));
+      c.wr(TXF0, run);
+      c.wr(CTRL, 1);
+      let n = 0;
+      for (; !(c.rd(FLEVEL) & 0xf0) && n < 100; n++) c.run(1);
+      return n;
+    };
+    const plain = cyclesTo(0, SET_X(5));
+    expect(cyclesTo(31 << 8, SET_X(5))).toBe(plain);
+    expect(cyclesTo(0, SET_X(5) | (7 << 8))).toBe(plain + 7);
+  });
+
+  it('with INLINE_OUT_EN, a bit of the data says whether an OUT or a MOV writes the pins', () => {
+    const c = chip();
+    c.wr(PINCTRL, 2 << 20); // OUT pins 0 and 1
+    c.wr(EXECCTRL, 0x1f000 | INLINE_OUT_EN | (4 << 19)); // bit 4
+    c.wr(INSTR, SET_X(0b00011));
+    c.wr(INSTR, MOV_PINS_X);
+    expect(c.rd(PADOUT)).toBe(0);
+    c.wr(INSTR, SET_X(0b10011));
+    c.wr(INSTR, MOV_PINS_X);
+    expect(c.rd(PADOUT)).toBe(3);
+  });
+
+  it("with OUT_STICKY, a state machine's last write stays over what another does to the pins, till it lets go", () => {
+    const c = chip();
+    c.wr(PINCTRL, 1 << 20); // both state machines: OUT pin 0
+    c.wr(PINCTRL1, 1 << 20);
+    c.wr(EXECCTRL1, 0x1f000 | OUT_STICKY | INLINE_OUT_EN | (4 << 19));
+    c.wr(INSTR1, SET_X(0b10001));
+    c.wr(INSTR1, MOV_PINS_X); // held high
+    c.wr(INSTR, MOV_PINS_X); // X is 0
+    expect(c.rd(PADOUT)).toBe(1);
+    c.wr(INSTR1, SET_X(0));
+    c.wr(INSTR1, MOV_PINS_X); // disabled: let go
+    c.wr(INSTR, MOV_PINS_X);
+    expect(c.rd(PADOUT)).toBe(0);
+    expect(c.rd(SHIFTCTRL1)).toBe(0xc0000);
+  });
+});
+
 describe('interrupts', () => {
   it('INTF forces an interrupt whatever INTE says (DMA INTF0: "remains asserted until INTF0 is cleared")', () => {
     const c = chip();
