@@ -8,11 +8,23 @@ export const wasmUrl = new URL('../dist/rp2040.wasm', import.meta.url);
 export const romUrl = new URL('../dist/bootrom-b2.bin', import.meta.url);
 
 const FLASH = 0x10000000;
-/** UF2: flags for blocks that don't go in the flash and for those that name their chip, and the RP2040's name. */
-const NOT_FLASH = 0x1;
+const SRAM = 0x20000000;
+const SRAM_SIZE = 264 * 1024;
+/** UF2: flags for blocks that aren't for the chip's memory and for those that name their chip, and the RP2040's name. */
+const NOT_MAIN = 0x1;
 const HAS_FAMILY = 0x2000;
 const RP2040_FAMILY = 0xe48bff56;
+const RP2350_FAMILIES = [0xe48bff57, 0xe48bff59, 0xe48bff5a, 0xe48bff5b];
+/** The watchdog's scratch registers 4 to 7, where the boot ROM looks for a program to start instead of the flash's. */
+const BOOT_VECTOR = 0x4005801c;
+const BOOT_MAGIC = 0xb007c0d3;
 const ROM_SIZE = 16384;
+const CORE_STATES = ['running', 'waiting', 'waiting', 'halted'];
+const FAULTS = [
+  '', 'read of an address with nothing there', 'write to an address with nothing there', 'unaligned access',
+  'ran off to an address with no code', 'undefined instruction', 'branch to an address without its Thumb bit',
+  'SVC where it cannot be taken', 'no memory for the stack', 'bad interrupt vector',
+];
 const TAP_MODES = { off: 0, serial: 1, i2s: 2 };
 
 /** The core, compiled, from bytes, a URL or a fetch response; by default dist/rp2040.wasm. */
@@ -36,21 +48,44 @@ async function bytesOf(source, what) {
   return source;
 }
 
-/** The flash a UF2 file writes, as blocks of bytes and where each goes; empty if it isn't one for the RP2040. */
-export function uf2Blocks(bytes) {
+const asBytes = (b) => {
+  if (b instanceof Uint8Array) return b;
+  if (ArrayBuffer.isView(b)) return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  if (b && Object.prototype.toString.call(b).endsWith('ArrayBuffer]')) return new Uint8Array(b);
+  throw new TypeError('a .uf2 is given as its bytes, a Uint8Array or an ArrayBuffer');
+};
+
+/** Every block of a UF2 file: where it goes, its bytes, and which of how many it is. */
+function* uf2(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const out = [];
   for (let o = 0; o + 512 <= bytes.length; o += 512) {
     if (view.getUint32(o, true) !== 0x0a324655 || view.getUint32(o + 4, true) !== 0x9e5d5157) continue;
-    // One file can hold programs for several chips (the Pico and the Pico 2): the boot ROM takes its own blocks.
     const flags = view.getUint32(o + 8, true);
-    if (flags & NOT_FLASH || (flags & HAS_FAMILY && view.getUint32(o + 28, true) !== RP2040_FAMILY)) continue;
     const size = view.getUint32(o + 16, true);
     if (size > 476) continue;
-    out.push({ address: view.getUint32(o + 12, true), data: bytes.subarray(o + 32, o + 32 + size) });
+    yield {
+      address: view.getUint32(o + 12, true),
+      data: bytes.subarray(o + 32, o + 32 + size),
+      count: view.getUint32(o + 24, true),
+      main: !(flags & NOT_MAIN),
+      family: flags & HAS_FAMILY ? view.getUint32(o + 28, true) : RP2040_FAMILY,
+    };
   }
+}
+
+/** The memory a UF2 file writes, as blocks of bytes and where each goes; empty if it isn't one for the RP2040. */
+export function uf2Blocks(bytes) {
+  const out = [];
+  // One file can hold programs for several chips (the Pico and the Pico 2): the boot ROM takes its own blocks.
+  for (const { address, data, main, family } of uf2(asBytes(bytes)))
+    if (main && family === RP2040_FAMILY) out.push({ address, data });
   return out;
 }
+
+const finite = (v, what) => {
+  if (!Number.isFinite(v)) throw new TypeError(`${what} is a number, not ${v}`);
+  return v;
+};
 
 export class RP2040 {
   /** A chip, powered off until reset() (loadUf2 resets it). */
@@ -101,19 +136,43 @@ export class RP2040 {
     this.exports.rp_flash_changed(offset, length);
   }
 
-  /** Erases the flash, writes a .uf2 into it and resets; returns the number of blocks it took. */
+  /**
+   * Erases the flash, writes a .uf2 into it and resets; returns the number of blocks it took. A .uf2 made to run
+   * from RAM is started there, as the boot ROM does, and the flash stays as it is.
+   */
   loadUf2(bytes) {
+    bytes = asBytes(bytes);
+    const all = [...uf2(bytes)];
+    if (!all.length) throw new Error('not a .uf2 file');
+    const mine = all.filter((b) => b.main && b.family === RP2040_FAMILY);
+    if (!mine.length)
+      throw new Error(
+        all.some((b) => RP2350_FAMILIES.includes(b.family))
+          ? 'this .uf2 is for the RP2350 (Pico 2), not the RP2040'
+          : 'this .uf2 has nothing for the RP2040',
+      );
+    const count = all.reduce((most, b) => Math.max(most, b.count), 0);
+    if (all.length < count) throw new Error(`this .uf2 is cut short: it has ${all.length} of ${count} blocks`);
     const flash = this.flash;
-    flash.fill(0xff);
-    let n = 0;
-    for (const { address, data } of uf2Blocks(bytes)) {
-      if (address < FLASH || address + data.length > FLASH + flash.length) continue;
-      flash.set(data, address - FLASH);
-      n++;
+    const within = (b, from, size) => b.address >= from && b.address + b.data.length <= from + size;
+    const inRam = mine.every((b) => within(b, SRAM, SRAM_SIZE));
+    const lost = inRam ? null : mine.find((b) => !within(b, FLASH, flash.length));
+    if (lost)
+      throw new Error(`this .uf2 writes to 0x${lost.address.toString(16)}, which isn't in the ${flash.length >> 20} MB flash`);
+    if (inRam) {
+      this.reset();
+      const x = this.exports;
+      const ram = new Uint8Array(x.memory.buffer, x.rp_sram(), SRAM_SIZE);
+      for (const { address, data } of mine) ram.set(data, address - SRAM);
+      // As the boot ROM leaves it for itself over the restart: the lowest address, and a stack at the top.
+      const pc = mine.reduce((low, b) => Math.min(low, b.address), Infinity) + 1;
+      [BOOT_MAGIC, pc ^ -BOOT_MAGIC, SRAM + SRAM_SIZE, pc].forEach((v, i) => this.write(BOOT_VECTOR + 4 * i, v));
+      return mine.length;
     }
-    if (!n) throw new Error('no blocks for the RP2040 flash in this file');
+    flash.fill(0xff);
+    for (const { address, data } of mine) flash.set(data, address - FLASH);
     this.reset();
-    return n;
+    return mine.length;
   }
 
   /** Power-on reset: memory cleared, the flash kept. */
@@ -148,14 +207,14 @@ export class RP2040 {
     return this.speed;
   }
   set cpuSpeed(speed) {
-    this.speed = Math.min(1, Math.max(1 / 64, speed));
+    this.speed = Math.min(1, Math.max(1 / 64, finite(speed, 'cpuSpeed')));
     this.exports.rp_slow(Math.round(256 / this.speed) - 256);
   }
 
   /** Runs the chip on by `us` of its time, handing each change it makes to onChange and the devices. */
   run(us) {
     const x = this.exports;
-    const end = x.rp_now_us() + us;
+    const end = x.rp_now_us() + finite(us, 'the time to run, in µs,');
     for (;;) {
       this.fire();
       this.feed();
@@ -174,7 +233,7 @@ export class RP2040 {
   /** Runs the chip `cycles` clk_sys cycles on. */
   runCycles(cycles) {
     const x = this.exports;
-    const end = this.cycles + cycles;
+    const end = this.cycles + finite(cycles, 'the number of cycles');
     for (;;) {
       this.fire();
       this.feed();
@@ -193,6 +252,7 @@ export class RP2040 {
 
   /** Calls `fn` when the chip's time reaches `timeUs`, during run or runCycles. */
   at(timeUs, fn) {
+    finite(timeUs, 'the time, in µs,');
     const t = this.timers;
     let i = t.length;
     while (i && t[i - 1].t > timeUs) i--;
@@ -282,8 +342,10 @@ export class RP2040 {
     this.exports.rp_tap(i, TAP_MODES[mode] ?? 0, clock, data, select);
   }
 
-  /** ADC input `channel` (0-3: GP26-29) at `volts`. */
+  /** ADC input `channel` (0-3: GP26-29, 4: the temperature sensor) at `volts`. */
   adc(channel, volts) {
+    if (![0, 1, 2, 3, 4].includes(channel)) throw new RangeError(`the ADC's channels are 0 to 4, not ${channel}`);
+    finite(volts, 'the voltage');
     this.exports.rp_adc_input(channel, volts, volts, 0);
   }
 
@@ -326,6 +388,18 @@ export class RP2040 {
 
   // ------------------------------------------------------------ debugging
 
+  /** What core `core` is doing: 'running', 'waiting' (WFI or WFE), 'halted' (a debugger, or BKPT) or 'locked up'. */
+  status(core = 0) {
+    const s = this.exports.rp_core_state(core);
+    const state = CORE_STATES[s & 0xff];
+    return state === 'halted' && ((s >> 8) & 0xffff) === 3 ? 'locked up' : state;
+  }
+  /** The last fault since reset, which on the chip is a HardFault: which core, at what instruction, and why; or null. */
+  get fault() {
+    const f = (k) => this.exports.rp_fault(k) >>> 0;
+    const count = f(0);
+    return count ? { count, core: f(1), pc: f(2), address: f(3), why: FAULTS[f(4)] ?? '' } : null;
+  }
   /** Core `core`'s register `n`, numbered as GDB does: r0-r12, 13 sp, 14 lr, 15 pc, 16 xPSR, 17 MSP, 18 PSP, 19 PRIMASK, 20 CONTROL. */
   reg(core, n) {
     return this.exports.rp_dbg_get(core, n) >>> 0;
