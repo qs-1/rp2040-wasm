@@ -1098,6 +1098,24 @@ describe('I2C', () => {
     expect(got).toEqual(Array.from({ length: 18 }, (_, i) => i));
   });
 
+  it('disabled in the middle of a transfer, it keeps the bus and goes on when enabled', () => {
+    const { m, s, run } = bus();
+    m(DATA, 1);
+    run();
+    m(ENABLE, 0);
+    m(DATA, 0x99); // lost
+    run(100);
+    expect(m(0x9c)).toBe(1); // IC_ENABLE_STATUS: not disabled yet
+    m(TAR, 0x42);
+    m(ENABLE, 1);
+    m(DATA, 2 | STOP);
+    run();
+    expect([s(DATA) & 0xfff, s(DATA) & 0xfff]).toEqual([0x801, 2]); // one transfer, addressed once
+    expect(s(RXFLR)).toBe(0);
+    m(ENABLE, 0);
+    expect(m(0x9c)).toBe(0);
+  });
+
   it('without restarts, a change of direction is a stop and a start', () => {
     const { m, s, run } = bus({ master: 0x20 });
     m(DATA, 1);

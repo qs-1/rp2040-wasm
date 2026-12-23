@@ -1398,7 +1398,7 @@ static u32 i2c_read(int n, u32 r) {
     case 0x90: return c->dma_rdlr;
     case 0x94: return c->sda_setup;
     case 0x98: return c->ack_gc;
-    case 0x9c: return c->enable & 1;
+    case 0x9c: return (c->enable & 1) | c->active;
     case 0xa0: return c->spklen;
     case 0xf4: return 0x000f0fee;
     case 0xf8: return 0x3230312a;
@@ -1419,7 +1419,7 @@ static void i2c_write(int n, u32 r, u32 v) {
     case 0x04: c->tar = v & 0xfff; break;
     case 0x08: c->sar = v & 0x3ff; break;
     case 0x10:
-      if (c->abrt_hold) break;  // flushed until TX_ABRT is cleared
+      if (c->abrt_hold || !(c->enable & 1)) break;  // flushed until TX_ABRT is cleared, and while it's disabled
       if (c->tx_n >= 16) {
         c->raw |= 8;  // TX_OVER
         break;
@@ -1453,12 +1453,12 @@ static void i2c_write(int n, u32 r, u32 v) {
       }
       c->enable = v & 5;
       if (!(v & 1)) {
+        // A master in the middle of a transfer goes on to its STOP, or without one holds the clock low until it's
+        // enabled again and given more to do (4.3.10.3): the SDK disables it to change the address each time.
         c->tx_n = c->rx_n = 0;
-        c->st = M_IDLE;
         c->s_st = S_IDLE;
-        c->active = c->again = c->s_hold = c->s_full = c->s_mine = c->waiting_scl = 0;
-        i2c_drive_lines(n, 1, 1);
-        ev_set(EV_I2C0 + n, ~0ull);
+        c->s_hold = c->s_full = c->s_mine = 0;
+        if (!c->active) i2c_drive_lines(n, 1, 1);
       } else {
         c->s_scl = i2c_scl_in(n);
         c->s_sda = i2c_sda_in(n);
