@@ -819,26 +819,32 @@ static void spi_write(int n, u32 r, u32 v) {
 
 enum {
   M_IDLE, M_START_A, M_START_B, M_BIT_SET, M_BIT_RISE, M_BIT_FALL, M_STOP_A, M_STOP_B, M_STOP_C,
-  M_RESTART_A, M_RESTART_B, M_RESTART_C, M_RESTART_D, M_HOLD, M_ACK_WAIT
+  M_RESTART_A, M_RESTART_B, M_RESTART_C, M_RESTART_D, M_HOLD, M_ACK_WAIT, M_RX_FULL
 };
+// What an address byte is: a 7-bit address, the general call, a START byte, or a 10-bit address's first byte, its
+// second, and its first again for a read.
+enum { A_7BIT, A_CALL, A_SBYTE, A_10A, A_10B, A_10R };
 
 typedef struct {
   u32 con, tar, sar, ss_h, ss_l, fs_h, fs_l, mask, raw, rx_tl, tx_tl, enable, sda_hold, abrt, dma_cr, dma_tdlr,
-      dma_rdlr, sda_setup, ack_gc, spklen;
+      dma_rdlr, sda_setup, ack_gc, spklen, nack_only;
   u16 txf[16];
-  u8 rxf[16];
+  u16 rxf[16];
   u32 tx_h, tx_n, rx_h, rx_n;
   u32 abrt_hold;  // after an abort the TX FIFO stays flushed until TX_ABRT is cleared
   // master
   u32 st, byte, bit, reading, cmd, dir, active, ack, waiting_scl, busy_byte;
+  u32 addr, again;     // the address byte (A_*) going out; the same command's next one, after a RESTART
+  u32 first;           // the next byte received is the first after the address
   u32 scl, sda;  // what it drives: 1 lets the line go
   // slave
-  u32 s_scl, s_sda, s_st, s_bits, s_byte, s_read, s_hold, s_out, s_rose;
+  u32 s_scl, s_sda, s_st, s_bits, s_byte, s_read, s_hold, s_out, s_rose, s_again, s_mine, s_10, s_full;
 } I2c;
 static I2c i2c[2];
 
-static u32 i2c_hcnt(I2c *c) { return ((c->con >> 1) & 3) == 1 ? c->ss_h : c->fs_h; }
-static u32 i2c_lcnt(I2c *c) { return ((c->con >> 1) & 3) == 1 ? c->ss_l : c->fs_l; }
+// How long the clock is high and low (4.3.14.1).
+static u32 i2c_hcnt(I2c *c) { return (((c->con >> 1) & 3) == 1 ? c->ss_h : c->fs_h) + c->spklen + 7; }
+static u32 i2c_lcnt(I2c *c) { return (((c->con >> 1) & 3) == 1 ? c->ss_l : c->fs_l) + 1; }
 static u32 i2c_scl_in(int i) { return role_in(i2c_role[i][1], F_I2C, 1); }
 static u32 i2c_sda_in(int i) { return role_in(i2c_role[i][0], F_I2C, 1); }
 
@@ -846,7 +852,7 @@ static void i2c_flags(int i) {
   I2c *c = &i2c[i];
   c->raw &= ~0x14u;
   // With TX_EMPTY_CTRL, empty also means the last byte has finished going out.
-  if (c->tx_n <= c->tx_tl && (!(c->con & 0x100) || !c->busy_byte)) c->raw |= 0x10;
+  if (((c->enable & 1) || c->active) && c->tx_n <= c->tx_tl && (!(c->con & 0x100) || !c->busy_byte)) c->raw |= 0x10;
   if (c->rx_n > c->rx_tl) c->raw |= 0x04;
   update_irqs();
   dma_kick();
@@ -889,6 +895,12 @@ static void i2c_begin_byte(int i, u64 t, u32 byte, u32 reading) {
   i2c_at(i, t + (c->sda_hold & 0xffff));
 }
 
+static void i2c_received(I2c *c, u32 byte) {
+  if (c->rx_n < 16) c->rxf[(c->rx_h + c->rx_n++) & 15] = (u16)((byte & 0xff) | (c->first << 11));  // FIRST_DATA_BYTE
+  else c->raw |= 2;  // RX_OVER
+  c->first = 0;
+}
+
 // After a byte's ninth clock: what comes next.
 static void i2c_after_byte(int i, u64 t) {
   I2c *c = &i2c[i];
@@ -907,7 +919,7 @@ static void i2c_after_byte(int i, u64 t) {
   u32 peek = c->txf[c->tx_h & 15];
   u32 read = (peek >> 8) & 1;
   if ((peek & 0x400) || read != c->dir) {
-    c->st = M_RESTART_A;
+    c->st = c->con & 0x20 ? M_RESTART_A : M_STOP_A;  // IC_RESTART_EN
     i2c_at(i, t + (c->sda_hold & 0xffff));
     return;
   }
@@ -921,26 +933,69 @@ static void i2c_after_byte(int i, u64 t) {
 static void i2c_send_address(int i, u64 t) {
   I2c *c = &i2c[i];
   u32 cmd;
-  i2c_next_cmd(c, &cmd);
-  c->cmd = cmd;
-  c->dir = (cmd >> 8) & 1;
-  c->busy_byte = 1;
-  i2c_flags(i);
-  // The address byte, then the command's own byte.
+  if (c->again) c->addr = c->again - 1;
+  else {
+    i2c_next_cmd(c, &cmd);
+    c->cmd = cmd;
+    c->dir = (cmd >> 8) & 1;
+    c->busy_byte = 1;
+    c->addr = c->tar & 0x800 ? (c->tar & 0x400 ? A_SBYTE : A_CALL) : c->con & 0x10 ? A_10A : A_7BIT;
+    i2c_flags(i);
+  }
+  c->again = 0;
   c->st = M_BIT_SET;
-  c->byte = ((c->tar & 0x7f) << 1) | c->dir;
+  c->byte = c->addr == A_7BIT ? ((c->tar & 0x7f) << 1) | c->dir
+            : c->addr == A_CALL ? 0
+            : c->addr == A_SBYTE ? 1
+            : 0xf0 | ((c->tar >> 7) & 6) | (c->addr == A_10R);
   c->reading = 0;
   c->bit = 0;
   c->ack = 2;  // 2: this is the address
   i2c_at(i, t + (c->sda_hold & 0xffff));
 }
 
+// The address byte's ninth clock is over: acknowledged or not, what now? Returns why to give up, or 0.
+static u32 i2c_after_address(int i, u64 t, u32 nack) {
+  I2c *c = &i2c[i];
+  if (c->addr == A_SBYTE) {
+    if (!nack) return 1u << 7;  // nothing should answer
+    c->again = 1 + (c->con & 0x10 ? A_10A : A_7BIT);
+  } else if (nack) {
+    return c->addr == A_7BIT ? 1 : c->addr == A_CALL ? 1u << 4 : c->addr == A_10B ? 1u << 2 : 1u << 1;
+  } else if (c->addr == A_10A) {
+    c->addr = A_10B;
+    i2c_begin_byte(i, t, c->tar & 0xff, 0);
+    return 0;
+  } else if (c->addr == A_10B && c->dir) {
+    c->again = 1 + A_10R;
+  }
+  if (c->again) {
+    c->st = M_RESTART_A;
+    i2c_at(i, t + (c->sda_hold & 0xffff));
+    return 0;
+  }
+  c->ack = 0;
+  c->first = c->dir;
+  i2c_begin_byte(i, t, c->dir ? 0 : c->cmd & 0xff, c->dir);
+  return 0;
+}
+
 static void i2c_master_try(int i, u64 t) {
   I2c *c = &i2c[i];
   if (!(c->enable & 1) || !(c->con & 1) || c->abrt_hold) return;
   if (c->st == M_IDLE && c->tx_n) {
+    if (c->enable & 4) return;  // TX_CMD_BLOCK
+    u32 read = (c->txf[c->tx_h & 15] >> 8) & 1, restarts = (c->con >> 5) & 1, special = (c->tar >> 11) & 1;
+    u32 why = special && !(c->tar & 0x400) ? (read ? 1u << 5 : 0)                     // a general call only writes
+              : special && !restarts ? 1u << 9                                         // a START byte
+              : (c->con & 0x10) && read && !restarts ? 1u << 10 : 0;                   // a 10-bit read
+    if (why) {
+      i2c_abort(i, why);
+      return;
+    }
     c->active = 1;
     c->raw |= 1u << 8;  // ACTIVITY
+    c->again = 0;
     c->st = M_START_A;
     i2c_at(i, t);
   } else if (c->st == M_HOLD && c->tx_n) {
@@ -951,8 +1006,6 @@ static void i2c_master_try(int i, u64 t) {
 static void i2c_event(int i, u64 t) {
   I2c *c = &i2c[i];
   u32 h = i2c_hcnt(c), l = i2c_lcnt(c), hold = c->sda_hold & 0xffff;
-  if (!h) h = 1;
-  if (!l) l = 1;
   switch (c->st) {
     case M_START_A:
       i2c_drive_lines(i, 1, 0);
@@ -985,16 +1038,27 @@ static void i2c_event(int i, u64 t) {
     case M_BIT_FALL: {
       u32 seen = i2c_sda_in(i);
       if (c->bit < 8 && c->reading) c->byte = (c->byte << 1) | seen;
+      if (c->bit < 8 && !c->reading && c->sda && !seen) {  // another master is sending a 0 where this one's is a 1
+        i2c_abort(i, 1u << 12);  // ARB_LOST
+        c->st = M_IDLE;
+        c->active = c->again = 0;
+        i2c_drive_lines(i, 1, 1);
+        i2c_flags(i);
+        break;
+      }
       u32 nack = c->bit == 8 && !c->reading && seen;
       i2c_drive_lines(i, 0, c->sda);
       if (c->bit < 8) {
         c->bit++;
         c->st = M_BIT_SET;
         if (c->bit == 8 && c->reading) {
+          if (c->rx_n >= 16 && (c->con & 0x200)) {
+            c->st = M_RX_FULL;  // RX_FIFO_FULL_HLD_CTRL: hold the clock till there's room
+            break;
+          }
+        received:
           // Before our ACK: NACK the last byte before a stop or a restart.
-          u32 rx = c->byte & 0xff;
-          if (c->rx_n < 16) c->rxf[(c->rx_h + c->rx_n++) & 15] = (u8)rx;
-          else c->raw |= 2;  // RX_OVER
+          i2c_received(c, c->byte);
           u32 last = (c->cmd & 0x200) || (c->tx_n && ((c->txf[c->tx_h & 15] & 0x400) || !((c->txf[c->tx_h & 15] >> 8) & 1)));
           if (!(c->cmd & 0x200) && !c->tx_n) {
             c->st = M_ACK_WAIT;  // decided once the next command comes
@@ -1008,24 +1072,22 @@ static void i2c_event(int i, u64 t) {
         break;
       }
       // The ninth clock is over.
-      if (nack) {
-        i2c_abort(i, c->ack == 2 ? 1 : 8);  // address or data not acknowledged
+      u32 addressing = c->ack == 2;
+      u32 why = addressing ? i2c_after_address(i, t, nack) : nack ? 8 : 0;
+      if (why) {
+        i2c_abort(i, why);  // address or data not acknowledged
         c->cmd |= 0x200;
         c->st = M_STOP_A;
         i2c_at(i, t + hold);
         i2c_flags(i);
         break;
       }
-      if (c->ack == 2) {
-        // The address went through: now the command that came with it.
-        c->ack = 0;
-        if (c->dir) i2c_begin_byte(i, t, 0, 1);
-        else i2c_begin_byte(i, t, c->cmd & 0xff, 0);
-        break;
-      }
-      i2c_after_byte(i, t);
+      if (!addressing) i2c_after_byte(i, t);
       break;
     }
+    case M_RX_FULL:
+      c->st = M_BIT_SET;
+      goto received;
     case M_STOP_A:
       i2c_drive_lines(i, 0, 0);
       c->st = M_STOP_B;
@@ -1075,8 +1137,47 @@ static void i2c_event(int i, u64 t) {
   }
 }
 
-// Slave: follow the lines as another master drives them.
-enum { S_IDLE, S_ADDR, S_WRITE, S_READ, S_SKIP };
+// Slave: follow the lines as another master drives them. S_SKIP: not for this one; S_ENOUGH: the master has read all it wants.
+enum { S_IDLE, S_ADDR, S_ADDR2, S_WRITE, S_READ, S_SKIP, S_ENOUGH };
+
+// A byte has come in: keep it and acknowledge it, or neither (IC_SLV_DATA_NACK_ONLY).
+static void i2c_slave_take(int i) {
+  I2c *c = &i2c[i];
+  if (!c->nack_only) i2c_received(c, c->s_byte);
+  i2c_drive_lines(i, c->scl, c->nack_only);
+  i2c_drive_lines(i, 1, c->nack_only);
+  i2c_flags(i);
+}
+
+// The address that came in: is it this slave's?
+static void i2c_slave_address(int i) {
+  I2c *c = &i2c[i];
+  u32 first = c->s_byte & 0xff, mine;
+  c->first = 1;
+  if (c->s_st == S_ADDR2) {
+    mine = first == (c->sar & 0xff);
+    c->s_10 = mine;
+    c->s_st = mine ? S_WRITE : S_SKIP;
+  } else if (first == 0 && c->ack_gc) {
+    mine = 1;
+    c->raw |= 1u << 11;  // GEN_CALL
+    c->s_st = S_WRITE;
+  } else if (c->con & 8) {  // a 10-bit address: its first byte, or that again for a read
+    mine = (first & 0xfe) == (0xf0 | ((c->sar >> 7) & 6)) && (!(first & 1) || c->s_10);
+    c->s_st = !mine ? S_SKIP : first & 1 ? S_READ : S_ADDR2;
+  } else {
+    mine = first >> 1 == (c->sar & 0x7f);
+    c->s_st = !mine ? S_SKIP : first & 1 ? S_READ : S_WRITE;
+  }
+  if (!mine) return;
+  if (first || c->s_st != S_WRITE) c->s_mine = 1;
+  if (c->s_again) c->raw |= 1u << 12;  // RESTART_DET
+  c->s_again = 0;
+  if (c->s_st == S_READ && c->tx_n) i2c_abort(i, 1u << 13);  // SLVFLUSH_TXFIFO: left from the last time
+  i2c_drive_lines(i, 1, 0);  // ACK
+  i2c_flags(i);
+}
+
 static void i2c_slave_input(int i, u64 t) {
   I2c *c = &i2c[i];
   u32 scl = i2c_scl_in(i), sda = i2c_sda_in(i);
@@ -1086,51 +1187,50 @@ static void i2c_slave_input(int i, u64 t) {
   if (!(c->enable & 1) || (c->con & 0x40)) return;  // disabled, or slave mode off
   if (scl && was_scl && sda != was_sda && c->st == M_IDLE) {
     if (!sda) {  // START or repeated START
-      if (c->s_st != S_IDLE) c->raw |= 1u << 12;
       c->raw |= 1u << 10;
+      if (c->s_st == S_IDLE) c->s_10 = 0;
+      c->s_again = c->s_mine;
       c->s_st = S_ADDR;
       c->s_bits = 0;
       c->s_byte = 0;
       c->s_rose = 0;
     } else {  // STOP
-      if (c->s_st != S_IDLE && c->s_st != S_SKIP) c->raw |= 1u << 9;
+      if (c->s_st != S_IDLE && (c->s_mine || !(c->con & 0x80))) c->raw |= 1u << 9;  // STOP_DET_IFADDRESSED
       c->s_st = S_IDLE;
-      if (c->s_read) c->raw |= 1u << 7;  // RX_DONE
-      c->s_read = 0;
-      i2c_drive_lines(i, 1, 1);
+      c->s_mine = 0;
     }
+    i2c_drive_lines(i, 1, 1);
     i2c_flags(i);
     return;
   }
-  if (c->s_st == S_IDLE || c->s_st == S_SKIP) return;
+  if (c->s_st == S_IDLE || c->s_st == S_SKIP || c->s_st == S_ENOUGH) return;
   if (scl && !was_scl) {
     c->s_rose = 1;
     // Rising clock: read the bit.
     if (c->s_bits < 8) {
       if (c->s_st != S_READ) c->s_byte = (c->s_byte << 1) | sda;
-    } else if (c->s_st == S_READ && sda) {
-      c->s_st = S_SKIP;  // the master NACKed: it's done reading
+    } else if (c->s_st == S_READ && c->s_read && sda) {
+      c->s_st = S_ENOUGH;  // the master NACKed: it has all it wants
+      c->raw |= 1u << 7;  // RX_DONE
+      i2c_flags(i);
     }
   } else if (!scl && was_scl && c->s_rose) {
     // Falling clock (after a bit, not the start's): the next bit, or the ACK.
     c->s_rose = 0;
     c->s_bits++;
     if (c->s_bits == 8) {
-      if (c->s_st == S_ADDR) {
-        u32 addr = c->s_byte >> 1, rd = c->s_byte & 1;
-        if (addr != (c->sar & 0x7f)) {
-          c->s_st = S_SKIP;
+      if (c->s_st == S_ADDR || c->s_st == S_ADDR2) {
+        c->s_read = 0;
+        i2c_slave_address(i);
+      } else if (c->s_st == S_WRITE) {
+        if (c->rx_n >= 16 && (c->con & 0x200)) {
+          c->s_full = 1;  // RX_FIFO_FULL_HLD_CTRL: hold the clock till there's room
+          i2c_drive_lines(i, 0, 1);
           return;
         }
-        c->s_st = rd ? S_READ : S_WRITE;
-        c->s_read = rd;
-        i2c_drive_lines(i, 1, 0);  // ACK
-      } else if (c->s_st == S_WRITE) {
-        if (c->rx_n < 16) c->rxf[(c->rx_h + c->rx_n++) & 15] = (u8)c->s_byte;
-        else c->raw |= 2;
-        i2c_drive_lines(i, 1, 0);
-        i2c_flags(i);
+        i2c_slave_take(i);
       } else {
+        c->s_read = 1;
         i2c_drive_lines(i, 1, 1);  // let the master ACK
       }
     } else if (c->s_bits == 9) {
@@ -1159,14 +1259,21 @@ static void i2c_slave_input(int i, u64 t) {
   (void)t;
 }
 
+// There's a byte to send, or room for one again: let the clock go.
 static void i2c_slave_feed(int i) {
   I2c *c = &i2c[i];
+  if (c->s_full && c->rx_n < 16) {
+    c->s_full = 0;
+    i2c_slave_take(i);
+  }
   if (!c->s_hold || !c->tx_n) return;
   u32 cmd;
   i2c_next_cmd(c, &cmd);
   c->s_out = cmd & 0xff;
   c->s_hold = 0;
-  i2c_drive_lines(i, 1, (c->s_out >> 7) & 1);
+  // The data first, then the clock: SDA moving while the clock is high would be a start or a stop.
+  i2c_drive_lines(i, 0, (c->s_out >> 7) & 1);
+  i2c_drive_lines(i, 1, c->sda);
   i2c_flags(i);
 }
 
@@ -1242,6 +1349,8 @@ static u32 i2c_read(int n, u32 r) {
         c->rx_n--;
         took();
         i2c_flags(n);
+        if (c->st == M_RX_FULL) i2c_event(n, access_cycles());
+        i2c_slave_feed(n);
       }
       return v;
     case 0x14: return c->ss_h;
@@ -1283,6 +1392,7 @@ static u32 i2c_read(int n, u32 r) {
     case 0x78: return c->rx_n;
     case 0x7c: return c->sda_hold;
     case 0x80: return c->abrt;
+    case 0x84: return c->nack_only;
     case 0x88: return c->dma_cr;
     case 0x8c: return c->dma_tdlr;
     case 0x90: return c->dma_rdlr;
@@ -1302,6 +1412,8 @@ static u32 i2c_read(int n, u32 r) {
 static void i2c_write(int n, u32 r, u32 v) {
   I2c *c = &i2c[n];
   u64 t = access_cycles();
+  // These can be written only while it's disabled.
+  if ((c->enable & 1) && (r == 0 || r == 0x08 || (r >= 0x14 && r <= 0x20) || r == 0x84 || r == 0xa0)) return;
   switch (r) {
     case 0x00: c->con = v & 0x7ff; break;
     case 0x04: c->tar = v & 0xfff; break;
@@ -1324,10 +1436,10 @@ static void i2c_write(int n, u32 r, u32 v) {
         i2c_slave_feed(n);
       }
       break;
-    case 0x14: c->ss_h = v & 0xffff; break;
-    case 0x18: c->ss_l = v & 0xffff; break;
-    case 0x1c: c->fs_h = v & 0xffff; break;
-    case 0x20: c->fs_l = v & 0xffff; break;
+    case 0x14: c->ss_h = (v & 0xffff) < 6 ? 6 : v & 0xffff; break;
+    case 0x18: c->ss_l = (v & 0xffff) < 8 ? 8 : v & 0xffff; break;
+    case 0x1c: c->fs_h = (v & 0xffff) < 6 ? 6 : v & 0xffff; break;
+    case 0x20: c->fs_l = (v & 0xffff) < 8 ? 8 : v & 0xffff; break;
     case 0x30: c->mask = v & 0x1fff; break;
     case 0x38: c->rx_tl = v & 0xff; break;
     case 0x3c: c->tx_tl = v & 0xff; break;
@@ -1336,6 +1448,7 @@ static void i2c_write(int n, u32 r, u32 v) {
         i2c_abort(n, 1u << 16);  // user abort
         c->cmd |= 0x200;
         c->st = M_STOP_A;
+        c->again = 0;
         i2c_at(n, t);
       }
       c->enable = v & 5;
@@ -1343,7 +1456,7 @@ static void i2c_write(int n, u32 r, u32 v) {
         c->tx_n = c->rx_n = 0;
         c->st = M_IDLE;
         c->s_st = S_IDLE;
-        c->active = 0;
+        c->active = c->again = c->s_hold = c->s_full = c->s_mine = c->waiting_scl = 0;
         i2c_drive_lines(n, 1, 1);
         ev_set(EV_I2C0 + n, ~0ull);
       } else {
@@ -1353,13 +1466,13 @@ static void i2c_write(int n, u32 r, u32 v) {
       }
       break;
     case 0x7c: c->sda_hold = v; break;
-    case 0x84: break;
+    case 0x84: c->nack_only = v & 1; break;
     case 0x88: c->dma_cr = v & 3; break;
     case 0x8c: c->dma_tdlr = v & 15; break;
     case 0x90: c->dma_rdlr = v & 15; break;
     case 0x94: c->sda_setup = v & 0xff; break;
     case 0x98: c->ack_gc = v & 1; break;
-    case 0xa0: c->spklen = v & 0xff; break;
+    case 0xa0: c->spklen = (v & 0xff) ? v & 0xff : 1; break;
   }
   i2c_flags(n);
 }

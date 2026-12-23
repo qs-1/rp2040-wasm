@@ -11,6 +11,9 @@ interface Chip {
   wr(a: number, v: number): void;
   run(cycles: number): void;
   clkSys(): number;
+  /** Which pins it drives low; and what comes in on every pin. */
+  low(): number;
+  input(levels: number): void;
   flash: Uint8Array;
 }
 
@@ -26,6 +29,11 @@ function chip(): Chip {
     wr: (a, v) => x.rp_dbg_write(0, a, v >>> 0, 4),
     run: (n) => x.rp_run(n),
     clkSys: () => x.rp_clk_sys() >>> 0,
+    low: () => (x.rp_pin_oe() & ~x.rp_pin_out()) >>> 0,
+    input: (levels) => {
+      x.rp_pins_ext(0x3fffffff);
+      x.rp_set_inputs(levels);
+    },
     flash: new Uint8Array(x.memory.buffer, x.rp_flash(), x.rp_flash_size()),
   };
   c.wr(0x4000c000 | 0x3000, 0x01ffffff); // RESETS: everything out of reset
@@ -927,5 +935,200 @@ describe('UART', () => {
     c.wr(DR, 65);
     c.run(170);
     expect(c.rd(FR) & 8).toBe(0);
+  });
+});
+
+describe('I2C', () => {
+  const [MASTER, SLAVE] = [0x40044000, 0x40048000];
+  const [CON, TAR, SAR, DATA, SS_H, SS_L, RAW, CLR, CLR_ABRT, ENABLE, STATUS, RXFLR, ABRT, NACK] =
+    [0, 4, 8, 0x10, 0x14, 0x18, 0x34, 0x40, 0x54, 0x6c, 0x70, 0x78, 0x80, 0x84];
+  const [RX_DONE, TX_ABRT, RD_REQ, STOP_DET, GEN_CALL, RESTART_DET] = [1 << 7, 1 << 6, 1 << 5, 1 << 9, 1 << 11, 1 << 12];
+  const [READ, STOP, RESTART] = [0x100, 0x200, 0x400];
+  /** I2C0 (GPIO4, 5) as the master and I2C1 (GPIO6, 7) as a slave, on one pair of wires with pull-ups. */
+  const bus = ({ tar = 0x42, sar = 0x42, master = 0, slave = 0 } = {}) => {
+    const c = chip();
+    const wave: number[] = []; // SDA and SCL at every step
+    const step = () => {
+      const low = c.low();
+      const v = (~(low | (low >> 2)) >> 4) & 3;
+      c.input((v << 4) | (v << 6));
+      wave.push(v);
+      c.run(1);
+    };
+    const m = (r: number, v?: number) => (v === undefined ? c.rd(MASTER + r) : (c.wr(MASTER + r, v), 0));
+    const s = (r: number, v?: number) => (v === undefined ? c.rd(SLAVE + r) : (c.wr(SLAVE + r, v), 0));
+    for (const pin of [4, 5, 6, 7]) c.wr(0x40014004 + 8 * pin, 3);
+    c.input(0xf0);
+    m(CON, 0x63 ^ (master & 0x20) | (master & ~0x20)); // standard speed, restarts on
+    m(TAR, tar);
+    m(SS_H, 20);
+    m(SS_L, 30);
+    s(CON, 0x02 | slave);
+    s(SAR, sar);
+    s(ENABLE, 1);
+    m(ENABLE, 1);
+    const run = (n = 4000) => {
+      for (let i = 0; i < n; i++) step();
+    };
+    return { m, s, run, wave };
+  };
+
+  it('the clock is high and low for as long as its counts and the filter make it', () => {
+    const { m, run, wave } = bus();
+    m(DATA, 0x55);
+    m(DATA, 0x55 | STOP);
+    run(1500);
+    const runs: number[] = [];
+    wave.forEach((v, i) => (i && (v & 2) === (wave[i - 1] & 2) ? runs[runs.length - 1]++ : runs.push(1)));
+    expect(runs[4]).toBe(20 + 7 + 7); // HCNT + SPKLEN + 7
+    expect(runs[5]).toBe(30 + 1); // LCNT + 1
+  });
+
+  it('writes and reads with a 10-bit address', () => {
+    const { m, s, run } = bus({ tar: 0x2a5, sar: 0x2a5, master: 0x10, slave: 8 });
+    m(DATA, 0x5a | STOP);
+    run();
+    expect(m(ABRT)).toBe(0);
+    expect(s(DATA)).toBe(0x5a | 0x800); // FIRST_DATA_BYTE
+    m(DATA, READ | STOP);
+    run();
+    expect(s(RAW) & (RD_REQ | RESTART_DET)).toBe(RD_REQ | RESTART_DET);
+    s(DATA, 0xc3);
+    run();
+    expect(m(DATA) & 0xff).toBe(0xc3);
+  });
+
+  it('a 10-bit address nobody has says which byte went unanswered', () => {
+    for (const [sar, bit] of [[0x1a5, 1], [0x2a6, 2]]) {
+      const { m, run } = bus({ tar: 0x2a5, sar, master: 0x10, slave: 8 });
+      m(DATA, 0x5a | STOP);
+      run();
+      expect(m(ABRT) & 0xffff).toBe(1 << bit);
+    }
+  });
+
+  it('a general call reaches a slave of another address', () => {
+    const { m, s, run } = bus({ tar: 0x800, sar: 0x33 });
+    m(DATA, 0x06 | STOP);
+    run();
+    expect(m(ABRT)).toBe(0);
+    expect(s(RAW) & GEN_CALL).toBe(GEN_CALL);
+    expect(s(DATA) & 0xff).toBe(6);
+    m(DATA, READ | STOP); // it only writes
+    run();
+    expect(m(ABRT) & 0xffff).toBe(1 << 5);
+  });
+
+  it('a START byte goes out before the address', () => {
+    const { m, s, run, wave } = bus({ tar: 0xc42 });
+    m(DATA, 0x77 | STOP);
+    run();
+    const clocks = wave.filter((v, i) => i && v & 2 && !(wave[i - 1] & 2)).length;
+    expect(clocks).toBe(9 * 3 + 2); // three bytes, the restart and the stop
+    expect(s(RAW) & RESTART_DET).toBe(0);
+    expect(m(ABRT)).toBe(0);
+    expect(s(DATA) & 0xff).toBe(0x77);
+  });
+
+  it('a slave is told when the master has read enough, and of the stop', () => {
+    const { m, s, run } = bus();
+    m(DATA, READ);
+    m(DATA, READ | RESTART);
+    run();
+    s(DATA, 1);
+    run();
+    expect(s(RAW) & (RX_DONE | STOP_DET)).toBe(RX_DONE); // at the NACK before the restart
+    s(CLR);
+    s(DATA, 2);
+    run();
+    m(DATA, 0 | STOP); // on to writing
+    run();
+    expect(s(RAW) & STOP_DET).toBe(STOP_DET);
+    expect(s(RXFLR)).toBe(1);
+  });
+
+  it('a slave’s bytes left from the last read are thrown away at the next', () => {
+    const { m, s, run } = bus();
+    s(DATA, 0x99);
+    m(DATA, READ | STOP);
+    run();
+    expect(s(ABRT) & 0xffff).toBe(1 << 13);
+    expect(s(RAW) & (TX_ABRT | RD_REQ)).toBe(TX_ABRT | RD_REQ);
+    s(CLR_ABRT);
+    s(DATA, 0x11);
+    run();
+    expect(m(DATA) & 0xff).toBe(0x11);
+  });
+
+  it('a slave set to refuse data answers its address and not the data', () => {
+    const { m, s, run } = bus();
+    s(ENABLE, 0);
+    s(NACK, 1);
+    s(ENABLE, 1);
+    m(DATA, 0x5a | STOP);
+    run();
+    expect(m(ABRT) & 0xffff).toBe(8);
+    expect(s(RXFLR)).toBe(0);
+  });
+
+  it('a slave hears of a stop that was not for it, unless told not to', () => {
+    for (const [con, told] of [[0, STOP_DET], [0x80, 0]]) {
+      const { m, s, run } = bus({ tar: 0x20, slave: con });
+      m(DATA, 0x5a | STOP);
+      run();
+      expect(m(ABRT) & 0xffff).toBe(1);
+      expect(s(RAW) & STOP_DET).toBe(told);
+    }
+  });
+
+  it('with its receive FIFO full a slave holds the clock, if told to', () => {
+    const { m, s, run } = bus({ slave: 0x200 });
+    for (let i = 0; i < 16; i++) m(DATA, i);
+    run(12000);
+    m(DATA, 16);
+    m(DATA, 17 | STOP);
+    run();
+    expect(s(RXFLR)).toBe(16);
+    expect(m(STATUS) & 0x20).toBe(0x20); // still at it
+    const got = Array.from({ length: 18 }, () => {
+      const v = s(DATA) & 0xff;
+      run(1500);
+      return v;
+    });
+    expect(got).toEqual(Array.from({ length: 18 }, (_, i) => i));
+  });
+
+  it('without restarts, a change of direction is a stop and a start', () => {
+    const { m, s, run } = bus({ master: 0x20 });
+    m(DATA, 1);
+    m(DATA, READ | STOP);
+    run();
+    expect(s(RAW) & (STOP_DET | RESTART_DET)).toBe(STOP_DET);
+  });
+
+  it('gives up where another master sends a 0 for its 1', () => {
+    const c = chip();
+    for (const pin of [4, 5]) c.wr(0x40014004 + 8 * pin, 3);
+    c.input(0x20); // SDA held low
+    c.wr(MASTER + CON, 0x63);
+    c.wr(MASTER + ENABLE, 1);
+    c.wr(MASTER + DATA, STOP);
+    for (let i = 0; i < 4000; i++) {
+      c.input(~c.low() & 0x20);
+      c.run(1);
+    }
+    expect(c.rd(MASTER + ABRT) & 0xffff).toBe(1 << 12);
+  });
+
+  it('its settings can be written only while it is disabled, and have least values', () => {
+    const { m } = bus();
+    m(CON, 0);
+    m(SS_H, 99);
+    expect([m(CON), m(SS_H)]).toEqual([0x63, 20]);
+    m(ENABLE, 0);
+    m(SS_H, 1);
+    m(SS_L, 1);
+    expect([m(SS_H), m(SS_L)]).toEqual([6, 8]);
+    expect(m(RAW) & 0x10).toBe(0); // TX_EMPTY isn't raised while disabled
   });
 });
