@@ -9,6 +9,7 @@ typedef struct {
   u32 txf[8], rxf[8], tx_h, tx_n, rx_h, rx_n;
   u32 exec_instr, exec_pending;  // an instruction to run next (OUT EXEC, MOV EXEC, SMx_INSTR)
   u32 stalled, irq_waiting;
+  u32 held[2], held_v[2];  // with OUT_STICKY, the pins its last OUT or SET goes on driving, and to what (levels, directions)
   u64 tq;  // its next clock, in 1/256 cycles
 } Sm;
 
@@ -21,6 +22,7 @@ typedef struct {
   u32 dirty;    // a pin changed since the last refresh
   u32 quiet;    // only taps follow its pins: see pio_quiet
   u32 forced;   // state machines holding a stalled instruction written to SMx_INSTR (EXEC_STALLED)
+  u32 sticky;   // a state machine has OUT_STICKY or INLINE_OUT_EN on
 } Pio;
 static Pio pio[2];
 static u32 pio_reads_mask, pio_reads_set = 1;  // see pio_reads
@@ -65,6 +67,31 @@ static void pio_set_pins(Pio *p, u32 base, u32 count, u32 v, int dirs) {
   if (*reg != was) p->dirty = 1;
 }
 
+// What an OUT, a SET or a MOV to pins writes. With INLINE_OUT_EN, one bit of an OUT's or MOV's data (OUT_EN_SEL) says
+// whether it writes at all. With OUT_STICKY the write goes on, over what other state machines do to the pins, until
+// the next one, or until one that's turned off.
+#define OUT_STICKY (1u << 17)
+#define INLINE_OUT_EN (1u << 18)
+static void sm_write_pins(Pio *p, Sm *s, int set, u32 v, int dirs) {
+  u32 exec = s->execctrl, base = set ? s->pinctrl >> 5 : s->pinctrl, count = set ? (s->pinctrl >> 26) & 7 : (s->pinctrl >> 20) & 63;
+  u32 on = set || !(exec & INLINE_OUT_EN) || ((v >> ((exec >> 19) & 31)) & 1);
+  base &= 31;
+  if (on) pio_set_pins(p, base, count, v, dirs);
+  if (!(exec & OUT_STICKY)) return;
+  u32 m = on ? count > 31 ? ~0u : (1u << count) - 1 : 0;
+  v &= m;
+  s->held[dirs] = base ? m << base | m >> (32 - base) : m;
+  s->held_v[dirs] = base ? v << base | v >> (32 - base) : v;
+}
+static void pio_hold_pins(Pio *p) {
+  for (int k = 0; k < 4; k++)
+    for (int dirs = 0; dirs < 2; dirs++) {
+      Sm *s = &p->sm[k];
+      u32 *reg = dirs ? &p->oe : &p->out, v = (*reg & ~s->held[dirs]) | s->held_v[dirs];
+      if (v != *reg) *reg = v, p->dirty = 1;
+    }
+}
+
 static u32 pio_in_pins(u32 base) {
   u32 in = pin_in;
   return (in >> (base & 31)) | (base ? in << (32 - (base & 31)) : 0);
@@ -78,6 +105,7 @@ static void sm_restart(Sm *s) {
   s->stalled = 0;
   s->irq_waiting = 0;
   s->exec_pending = 0;
+  s->held[0] = s->held[1] = s->held_v[0] = s->held_v[1] = 0;
 }
 
 static void pio_reset_block(int n) {
@@ -127,15 +155,9 @@ static void sm_step(Pio *p, int k, u64 t) {
   u32 field = (ins >> 8) & 31;
   u32 delay = field & ((1u << dbits) - 1);
   // Side-set happens when the instruction is issued, stall or not.
-  if (ss_count) {
-    u32 side = field >> dbits;
-    u32 n = ss_count, on = 1;
-    if (side_en) {
-      on = (side >> (n - 1)) & 1;
-      n--;
-    }
-    if (on && n) pio_set_pins(p, (pinctrl >> 10) & 31, n, side & ((1u << n) - 1), (exec >> 29) & 1);
-  }
+  u32 side = field >> dbits, side_n = ss_count;
+  if (side_n && side_en) side_n = (side >> (side_n - 1)) & 1 ? side_n - 1 : 0;
+  if (side_n) pio_set_pins(p, (pinctrl >> 10) & 31, side_n, side, (exec >> 29) & 1);
   u32 op = ins >> 13, arg = ins & 0xff;
   u32 jumped = 0, stall = 0;
   switch (op) {
@@ -229,11 +251,11 @@ static void sm_step(Pio *p, int k, u64 t) {
       }
       s->osr_n = s->osr_n + n > 32 ? 32 : s->osr_n + n;
       switch (dst) {
-        case 0: pio_set_pins(p, pinctrl & 31, (pinctrl >> 20) & 63, d, 0); break;
+        case 0: sm_write_pins(p, s, 0, d, 0); break;
         case 1: s->x = d; break;
         case 2: s->y = d; break;
         case 3: break;
-        case 4: pio_set_pins(p, pinctrl & 31, (pinctrl >> 20) & 63, d, 1); break;
+        case 4: sm_write_pins(p, s, 0, d, 1); break;
         case 5: s->pc = d & 31; jumped = 1; break;
         case 6: s->isr = d; s->isr_n = n; break;
         case 7: s->exec_instr = d & 0xffff; s->exec_pending = 2; break;
@@ -297,7 +319,7 @@ static void sm_step(Pio *p, int k, u64 t) {
       if (opn == 1) d = ~d;
       else if (opn == 2) d = rev32(d);
       switch (dst) {
-        case 0: pio_set_pins(p, pinctrl & 31, (pinctrl >> 20) & 63, d, 0); break;
+        case 0: sm_write_pins(p, s, 0, d, 0); break;
         case 1: s->x = d; break;
         case 2: s->y = d; break;
         case 4: s->exec_instr = d & 0xffff; s->exec_pending = 2; break;
@@ -328,15 +350,18 @@ static void sm_step(Pio *p, int k, u64 t) {
     }
     case 7: {  // SET
       u32 dst = (arg >> 5) & 7, d = arg & 31;
-      if (dst == 0) pio_set_pins(p, (pinctrl >> 5) & 31, (pinctrl >> 26) & 7, d, 0);
+      if (dst == 0) sm_write_pins(p, s, 1, d, 0);
       else if (dst == 1) s->x = d;
       else if (dst == 2) s->y = d;
-      else if (dst == 4) pio_set_pins(p, (pinctrl >> 5) & 31, (pinctrl >> 26) & 7, d, 1);
+      else if (dst == 4) sm_write_pins(p, s, 1, d, 1);
       break;
     }
   }
   if (op != 3) sm_autopull(s);
   if (p->dirty) {
+    // Where an OUT or a SET wrote the side-set's pins too, the side-set wins (3.5.6).
+    if (p->sticky) pio_hold_pins(p);
+    if (side_n) pio_set_pins(p, (pinctrl >> 10) & 31, side_n, side, (exec >> 29) & 1);
     p->dirty = 0;
     if (p->quiet) taps_quiet(p->out);
     else pins_refresh_pio((int)(p - pio));
@@ -349,6 +374,8 @@ static void sm_step(Pio *p, int k, u64 t) {
   p->forced &= ~(1u << k);
   // The instruction OUT or MOV EXEC handed over (2) runs next, in place of the program's; one from the
   // exec latch (1) is done.
+  // An OUT or MOV that hands one over ignores its own delay (3.4.5, 3.4.8).
+  if (s->exec_pending == 2) delay = 0;
   s->exec_pending = s->exec_pending == 2 ? 1 : 0;
   if (!jumped && !from_exec) s->pc = s->pc == ((exec >> 12) & 31) ? (exec >> 7) & 31 : (s->pc + 1) & 31;
   s->delay = delay;
@@ -377,7 +404,7 @@ static u32 pio_running_sms(Pio *p) { return (p->ctrl | p->forced) & 15; }
 static u32 pio_reads(void);
 static u32 pio_quiet(int n) {
   u32 m = sel_mask[F_PIO0 + n];
-  return m && m == tap_i2s && !(m & (seen_mask | io_irq_pins | pio_reads() | tap_serial)) &&
+  return m && !pio[n].sticky && m == tap_i2s && !(m & (seen_mask | io_irq_pins | pio_reads() | tap_serial)) &&
          !(m & (ov_out_inv | ov_out_lo | ov_out_hi)) && (pin_oe & m) == m && (pio[n].oe & m) == m;
 }
 
@@ -654,8 +681,17 @@ static void pio_write(int n, u32 r, u32 v) {
     Sm *s = &p->sm[k];
     switch ((r - 0x0c8) % 0x18) {
       case 0x00: s->clkdiv = v & 0xffffff00u; break;
-      case 0x04: s->execctrl = v & 0x7fffff9fu; break;
-      case 0x08: s->shiftctrl = v & 0xffff0000u; break;
+      case 0x04:
+        s->execctrl = v & 0x7fffff9fu;
+        if (!(v & OUT_STICKY)) s->held[0] = s->held[1] = s->held_v[0] = s->held_v[1] = 0;
+        p->sticky = 0;
+        for (int j = 0; j < 4; j++) p->sticky |= p->sm[j].execctrl & (OUT_STICKY | INLINE_OUT_EN);
+        break;
+      case 0x08:
+        // Joining the FIFOs or parting them empties both (the SDK's pio_sm_clear_fifos does it twice for that).
+        if ((s->shiftctrl ^ v) >> 30) s->tx_n = s->rx_n = 0;
+        s->shiftctrl = v & 0xffff0000u;
+        break;
       case 0x10:
         // Run at once, delay ignored; one that stalls waits as the state machine's next.
         s->exec_instr = v & 0xffff;

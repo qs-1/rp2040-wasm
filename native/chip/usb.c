@@ -135,6 +135,8 @@ static void usb_reset(void) {
   usb_sof_read = usb_conn_changed = 0;
   memset(usb_ep_buf_sel, 0, sizeof usb_ep_buf_sel);
   memset(usbram, 0, sizeof usbram);
+  usb_nak_poll = 0x100010;
+  ahb_misc[0x1084 >> 2] = 0x1f1f;  // USBPHY_TRIM
   host_device_changed();
 }
 

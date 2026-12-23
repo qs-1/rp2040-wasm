@@ -124,7 +124,7 @@ static void ssi_cs_changed(void) {
 static void ssi_reset(void) {
   memset(ssi_regs, 0, sizeof ssi_regs);
   SSI_REG(0x00) = 0x70000;  // 8-bit frames... DFS_32 = 7
-  SSI_REG(0x14) = 0;
+  SSI_REG(0xf4) = 0x3000000;
   ssi_rx_h = ssi_rx_n = 0;
   ssi_busy_until = 0;
   ssi_left = 0;
@@ -225,13 +225,15 @@ static void ssi_write(u32 off, u32 v) {
 static u32 xip_ctrl = 3, xip_stream_addr, xip_stream_ctr;
 static u32 xip_stream_pop(void) {
   if (!xip_stream_ctr) return 0;
-  u32 off = (xip_stream_addr & ~3u) & 0xffffff;
-  u32 v = off + 4 <= FLASH_SIZE ? ld32(flash + off) : 0xffffffffu;
+  u32 v = ld32(flash + (xip_stream_addr & (FLASH_SIZE - 1) & ~3u));
   xip_stream_addr += 4;
   xip_stream_ctr--;
   took();
   return v;
 }
+
+static u32 xip_ram_off(void) { return xip_ctrl & 9; }
+static u32 xip_writable(u32 a) { return a >> 24 == 0x10 || (a - 0x11000000u < 0x3000000 && !(xip_ctrl & 2)); }
 
 static u32 xip_ctrl_read(u32 off) {
   switch (off) {

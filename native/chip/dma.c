@@ -8,6 +8,7 @@
 
 typedef struct {
   u32 read, write, count, reload, ctrl;
+  u32 err;  // READ_ERROR or WRITE_ERROR, with AHB_ERROR
 } Dch;
 static Dch dch[DMA_CH];
 static u32 dma_intr, dma_inte[2], dma_intf[2];
@@ -24,15 +25,16 @@ static u32 dma_idle;   // none of them could move when last looked at: each wait
 static u32 dma_ints(int line) { return ((dma_intr & dma_inte[line]) | dma_intf[line]) & 0xfff; }
 static u32 dma_irq(int line) { return dma_ints(line) ? 1 : 0; }
 
+// (Software keeps the addresses aligned (2.5.1.1): RAM and registers don't look at the bits below the size.)
 static u32 dma_bus_read(u32 a, u32 size) {
   if (size == 0) return rd8(a);
-  if (size == 1) return rd16(a);
-  return rd32(a);
+  if (size == 1) return rd16(a & ~1u);
+  return rd32(a & ~3u);
 }
 static void dma_bus_write(u32 a, u32 v, u32 size) {
   if (size == 0) wr8(a, v);
-  else if (size == 1) wr16(a, v);
-  else wr32(a, v);
+  else if (size == 1) wr16(a & ~1u, v);
+  else wr32(a & ~3u, v);
 }
 
 // Whether a channel paced by DREQ `treq` would move a word now.
@@ -57,7 +59,7 @@ static int dma_dreq(u32 treq) {
       I2c *c = &i2c[(treq - 33) >> 1];
       return (c->dma_cr & 1) && c->rx_n > c->dma_rdlr;
     }
-    case 36: return (adc_fcs & 8) && adc_fn > 0;
+    case 36: return (adc_fcs & 8) && adc_fn >= adc_thresh();
     case 37: return xip_stream_ctr > 0;
     case 38: return (SSI_REG(0x4c) >> 1) & 1;
     case 39: ssi_fill(dma_t); return (SSI_REG(0x4c) & 1) && ssi_rx_n;
@@ -91,7 +93,11 @@ static int dma_feeds_spi(int i) {
     const Dch *c = &dch[j];
     if (((c->ctrl >> 16) & 0x1f) != 8 + (u32)i) continue;
     if (k >= 0 || !(c->ctrl & 1) || (c->ctrl & (1u << 15 | 1u << 5)) || c->count < 2) return -2;
-    if (c->write != 0x4003c008u + 0x4000u * (u32)i || c->read >> 28 != 2) return -2;
+    if (c->write != 0x4003c008u + 0x4000u * (u32)i) return -2;
+    // All of it in RAM, so none of it can be a bus error.
+    u32 off = c->read - 0x20000000u, size = (c->ctrl >> 2) & 3;
+    if (off >= SRAM_SIZE) return -2;
+    if ((c->ctrl & 0x10) && (!(c->ctrl & 0x3c0) || (c->ctrl & 0x400)) && c->count > (SRAM_SIZE - off) >> size) return -2;
     if ((sniff_ctrl & 1) && ((sniff_ctrl >> 1) & 15) == j) return -2;
     k = (int)j;
   }
@@ -145,7 +151,7 @@ static void sniff(u32 v, u32 size) {
   }
   u32 calc = (sniff_ctrl >> 5) & 15;
   if (calc <= 3) sniff_data = crc_step(sniff_data, v, bytes, calc);
-  else if (calc == 0xe) sniff_data ^= v;
+  else if (calc == 0xe) sniff_data = (sniff_data ^ (u32)__builtin_popcount(v)) & 1;  // 1 for an odd number of ones
   else if (calc == 0xf) sniff_data += v;
 }
 
@@ -167,7 +173,7 @@ static int dma_pick(void) {
   for (; m; m &= m - 1) {
     int i = (int)((rr + (u32)__builtin_ctz(m)) % DMA_CH);
     u32 ctrl = dch[i].ctrl, high = ctrl & 2;
-    if (!(ctrl & 1) || (!high && low >= 0) || !dma_dreq((ctrl >> 15) & 0x3f)) continue;
+    if (!(ctrl & 1) || (!high && low >= 0) || (dch[i].count && !dma_dreq((ctrl >> 15) & 0x3f))) continue;
     if (high) return i;
     low = i;
   }
@@ -179,11 +185,13 @@ static void dma_catchup(u64 t);
 static void dma_trigger(int i) {
   Dch *c = &dch[i];
   if (!(c->ctrl & 1)) return;
+  if (!dma_active) dma_catchup(access_cycles());
+  // It doesn't matter to a channel that's already running, wherever the trigger comes from (2.5.2.1).
+  if ((dma_on >> i) & 1) return;
   if (!dma_active) {
     // Triggered from outside (a core): what was already running catches up to now, and this channel's
     // transfers start after the write that triggered it, not in the stretch DMA is allowed to lag behind.
     u64 t = access_cycles();
-    dma_catchup(t);
     if (dma_t <= t) dma_t = t + 1;
   }
   c->count = c->reload;
@@ -193,10 +201,6 @@ static void dma_trigger(int i) {
   spi_upto(access_cycles());
   if (serving() && (c->write == 0x4003c008u || c->write == 0x40040008u)) spi_user[c->write == 0x40040008u] = serving();
   spi_settle();
-  if (!c->count) {
-    dma_finish(i);
-    return;
-  }
   u32 treq = (c->ctrl >> 15) & 0x3f;
   if (treq >= 0x3b && treq <= 0x3e && dma_timer_due[treq - 0x3b] < (double)dma_t) dma_timer_due[treq - 0x3b] = (double)dma_t;
 }
@@ -221,18 +225,41 @@ static void dma_feed(int i) {
   c->count--;
 }
 
+// It read from an address with nothing at it, or wrote to one: it stops there, and interrupts, IRQ_QUIET or not.
+static void dma_error(int i, u32 err) {
+  bus_error = 0;
+  dch[i].err |= 1u << 31 | err;
+  dma_on &= ~(1u << i);
+  dma_intr |= 1u << i;
+  update_irqs();
+}
+
 static void dma_move(int i) {
   Dch *c = &dch[i];
+  // Nothing to move: it's done, in the cycle it would have taken (so channels chained in a ring can't go round it
+  // without time passing).
+  if (!c->count) {
+    dma_finish(i);
+    return;
+  }
   u32 ctrl = c->ctrl, size = (ctrl >> 2) & 3;
   if (size == 3) size = 2;
   u32 step = 1u << size, treq = (ctrl >> 15) & 0x3f;
   u32 v;
   // Reading XIP's stream FIFO through its DMA port takes a word off it.
   v = dma_bus_read(c->read, size);
+  if (bus_error) {
+    dma_error(i, 1u << 30);
+    return;
+  }
   if (size == 2 && (ctrl & (1u << 22))) v = __builtin_bswap32(v);
   else if (size == 1 && (ctrl & (1u << 22))) v = (u32)__builtin_bswap16((u16)v);
   if ((sniff_ctrl & 1) && ((sniff_ctrl >> 1) & 15) == (u32)i && (ctrl & (1u << 23))) sniff(v, size);
   dma_bus_write(c->write, v, size);
+  if (bus_error) {
+    dma_error(i, 1u << 29);
+    return;
+  }
   u32 rbits = (ctrl >> 6) & 15, wring = (ctrl >> 10) & 1;
   if (ctrl & (1u << 4)) c->read = ring(c->read, step, wring ? 0 : rbits);
   if (ctrl & (1u << 5)) c->write = ring(c->write, step, wring ? rbits : 0);
@@ -297,7 +324,7 @@ static void dma_catchup(u64 t) {
     Dch *c = &dch[i];
     if (!(c->ctrl & 1)) continue;
     u32 treq = (c->ctrl >> 15) & 0x3f;
-    if (dma_dreq(treq) && t + DMA_BATCH < next) next = t + DMA_BATCH;
+    if ((!c->count || dma_dreq(treq)) && t + DMA_BATCH < next) next = t + DMA_BATCH;
   }
   u64 due = dma_due();
   if (due < next) next = due > t ? due : t + 1;
@@ -348,7 +375,7 @@ static u32 dma_read(u32 r) {
     int i = (int)(r >> 6);
     if (i >= DMA_CH) return 0;
     Dch *c = &dch[i];
-    u32 ctrl = c->ctrl | ((dma_on >> i) & 1 ? 1u << 24 : 0);
+    u32 ctrl = c->ctrl | c->err | ((dma_on >> i) & 1 ? 1u << 24 : 0);
     switch (r & 0x3c) {
       case 0x00: case 0x14: case 0x28: case 0x3c: return c->read;
       case 0x04: case 0x18: case 0x2c: case 0x34: return c->write;
@@ -404,11 +431,12 @@ static void dma_write(u32 r, u32 v) {
       case 0x0c:
         c->ctrl = v & 0x00ffffffu;
         trig = 1;
-        // Writing 1 to the error bits clears them; there are none to clear.
         break;
     }
-    if (!(c->ctrl & 1)) {
-      // Disabled: it pauses where it is.
+    u32 f = r & 0x3c;
+    if (f == 0x0c || f == 0x10 || f == 0x20 || f == 0x30) {
+      c->err &= ~v & (3u << 29);
+      if (c->err) c->err |= 1u << 31;
     }
     // A null trigger (0) starts nothing, but with IRQ_QUIET it interrupts: the end of a chain (2.5.2.3).
     if (trig && v) dma_trigger(i);
@@ -429,6 +457,8 @@ static void dma_write(u32 r, u32 v) {
       case 0x438: sniff_data = v; break;
       case 0x444:
         dma_on &= ~v;
+        for (int i = 0; i < DMA_CH; i++)
+          if ((v >> i) & 1) dch[i].count = 0;
         break;
     }
   }

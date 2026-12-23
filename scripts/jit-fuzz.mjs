@@ -1,8 +1,9 @@
-// Differential test: compiled code vs the interpreter, on random Thumb blocks and then on whole random programs in
-// flash, run for long enough that their blocks are made into traces.
+// Differential test: compiled code vs the interpreter, on random Thumb blocks, then on whole random programs in flash,
+// run for long enough that their blocks are made into traces, and then on programs in RAM and in flash that change their
+// own code and fault as they go, with interrupts coming at any moment.
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-const [wasmPath, jitPath, N = '3000'] = process.argv.slice(2);
+const [wasmPath, jitPath, N = '3000', SEED = '99'] = process.argv.slice(2);
 const { createJit } = await import(pathToFileURL(jitPath).href);
 const bytes = readFileSync(wasmPath);
 const mk = async () => (await WebAssembly.instantiate(bytes, {})).instance;
@@ -14,7 +15,7 @@ xa.rp_reset();
 xb.rp_reset();
 const jit = createJit(B);
 xb.rp_jit_enable(0);
-let seed = 99;
+let seed = Number(SEED);
 const rnd = () => {
   seed ^= seed << 13;
   seed ^= seed >>> 17;
@@ -165,13 +166,15 @@ const simple = [
 // and what moves sp and r7, outside functions only
 const moving = [
   () => 0x9000 | (lo() << 8) | (rnd() % 16),
-  () => pick([0xb000, 0xb080]) | (rnd() % 8),
   () => 0xb400 | (rnd() & 0x10f) | 1,
-  () => 0xbc00 | (rnd() & 0xf) | 1,
   () => pick([0xc700, 0xcf00]) | (rnd() & 0xf) | 1,
+  () => 0xbc00 | (rnd() & 0xf) | 1,
+  () => pick([0xb000, 0xb080]) | (rnd() % 8),
 ];
-const MOV_R7 = { data: 0x464f, peripheral: 0x4657 };
-function program() {
+const MOV_R7 = { data: 0x464f, peripheral: 0x4657, nowhere: 0x4667 };
+function program({ interrupted = false, patches = false, faults = false } = {}) {
+  // Where exceptions come, sp only moves by PUSH: what's below it is theirs to write on.
+  const outside = [...simple, ...(interrupted ? moving.slice(0, 3) : moving)];
   const code = [];
   const fix = []; // branches still to be filled in: { at, op, to } with `to` a label
   const labels = new Map();
@@ -195,7 +198,39 @@ function program() {
   const part = (from, deep) => {
     some(rnd() % 6, from);
     const kind = rnd() % 8;
-    if (kind < 3) {
+    if (patches && rnd() % 3 === 0) {
+      // The number in a MOVS further on, in this block or the next, is changed now and then to what's in a register.
+      const not = `over${names++}`;
+      if (rnd() % 2) chance();
+      branch(cond(), not);
+      const adr = code.length;
+      code.push(0, 0x7038 | lo()); // adr r7, target; strb lo, [r7]
+      labels.set(not, code.length);
+      some(rnd() % 6, simple.slice(0, 5));
+      if (rnd() % 2) code.push(0xf3bf, 0x8f6f); // isb
+      if (code.length % 2) code.push(0xbf00);
+      code[adr] = 0xa700 | ((code.length - (((adr + 2) >> 1) << 1)) >> 1);
+      code.push(0x2000 | (lo() << 8) | (rnd() & 0xff), MOV_R7.data);
+    } else if (faults && rnd() % 4 === 0) {
+      // An access that faults, always or at times: r12 is an address with nothing at it, or not aligned.
+      const always = rnd() % 3 === 0,
+        not = `over${names++}`;
+      if (!always) {
+        chance();
+        branch(cond(), not);
+      }
+      code.push(MOV_R7.nowhere);
+      some(rnd() % 3, simple.slice(0, 5));
+      code.push(
+        pick([
+          () => pick([0x6800, 0x6000, 0x8800, 0x8000]) | ((rnd() % 4) << 6) | (7 << 3) | lo(),
+          () => pick([0xc700, 0xcf00]) | (1 + (rnd() & 0xf)),
+          () => pick([0xde00, 0xb600]), // not an instruction
+        ])(),
+      );
+      if (!always) labels.set(not, code.length);
+      code.push(MOV_R7.data);
+    } else if (kind < 3) {
       // a few instructions skipped at times
       if (rnd() % 4) chance();
       const over = `over${names++}`;
@@ -253,7 +288,7 @@ function program() {
     0x3000 | (rnd() & 0xff) | 1,
     0x4683,
   ); // r11 = r11 * a + b
-  for (let i = 2 + (rnd() % 5); i > 0; i--) part([...simple, ...moving], true);
+  for (let i = 2 + (rnd() % 5); i > 0; i--) part(outside, true);
   code.push(0x3d01); // subs r5, #1
   branch(0xd000, 'out');
   branch(0xe000, 'top');
@@ -350,5 +385,96 @@ for (let t = 0; t < M; t++) {
   }
 }
 console.log(`${M} programs (${blocks} blocks, ${traces} traces), ${wrong} mismatches`);
+
+// ---- programs that change their code, fault and are interrupted. An interrupt can come at another moment in compiled
+// code (at the end of a block, not in the middle), and must make no difference: SysTick's handler, and HardFault's, which
+// goes on after what faulted, use the registers an exception saves and leave the flags anyhow.
+const VECTORS = 0x20000000,
+  RAMCODE = 0x20020000,
+  COUNTS = 0x20001000;
+const SYSTICK = [0x4a05, 0x6813, 0x3301, 0x6013, 0x2000, 0x43c1, 0x4249, 0x4770]; // ldr r2, =COUNTS; [r2]++; clobber; bx lr
+const HARDFAULT = [0x9806, 0x3002, 0x9006, 0x4a02, 0x6853, 0x3301, 0x6053, 0x4770]; // stacked pc += 2; COUNTS[1]++; bx lr
+let odd = 0,
+  took = 0,
+  faulted = 0,
+  compiled = 0;
+for (let t = 0; t < M; t++) {
+  const inRam = t % 2 === 0;
+  const code = program({ interrupted: true, patches: inRam, faults: t % 4 < 2 });
+  const pc0 = inRam ? RAMCODE : 0x10000000 + PLACE;
+  const regs = Array.from({ length: 8 }, rnd);
+  regs[5] = 500 + (rnd() % 1500);
+  regs[6] = (rnd() % 16) * 4;
+  regs[7] = DATA + 0x200 + (rnd() % 16) * 4;
+  const hi = [DATA + 0x800, regs[7], SCRATCH, rnd(), pick([0x30000000, 0x20042000, 0x1f000004, DATA + 1, DATA + 2])];
+  const data = Uint8Array.from({ length: 0x1000 }, rnd);
+  const every = pick([0, 37, 150, 1000, 5000]);
+  const outs = [];
+  for (const [useJit, tick] of [
+    [false, 0],
+    [false, every],
+    [true, every],
+  ]) {
+    const inst = await mk(),
+      x = inst.exports;
+    x.rp_reset();
+    x.rp_dbg_halt(1, 1);
+    const jit = useJit ? createJit(inst) : null;
+    const wr = (a, v, size = 4) => x.rp_dbg_write(0, a, v, size);
+    const half = new Uint8Array(new Uint16Array(code).buffer);
+    if (inRam) new Uint8Array(x.memory.buffer, x.rp_sram() + (pc0 - 0x20000000), half.length).set(half);
+    else new Uint8Array(x.memory.buffer, x.rp_flash() + PLACE, half.length).set(half);
+    if (!inRam) x.rp_flash_changed(PLACE, half.length);
+    new Uint8Array(x.memory.buffer, x.rp_sram() + (DATA - 0x20000000), data.length).set(data);
+    SYSTICK.forEach((h, i) => wr(0x20000200 + 2 * i, h, 2));
+    HARDFAULT.forEach((h, i) => wr(0x20000300 + 2 * i, h, 2));
+    wr(0x20000218, COUNTS);
+    wr(0x20000310, COUNTS);
+    wr(VECTORS + 4 * 15, 0x20000201);
+    wr(VECTORS + 4 * 3, 0x20000301);
+    wr(0xe000ed08, VECTORS);
+    regs.forEach((v, i) => x.rp_test_set_reg(i, v));
+    hi.forEach((v, i) => x.rp_test_set_reg(8 + i, v));
+    x.rp_test_set_pc(pc0);
+    x.rp_test_set_flags(0);
+    x.rp_dbg_set(0, 19, 0);
+    if (tick) {
+      wr(0xe000e014, tick);
+      wr(0xe000e018, 0);
+      wr(0xe000e010, 7);
+    }
+    for (let i = 0; i < 4000 && (x.rp_core_state(0) & 0xff) === 0; i++) {
+      x.rp_run(i < 100 ? 500 : 20000);
+      jit?.pump();
+    }
+    const out = { state: x.rp_core_state(0), pc: x.rp_core_pc(0) >>> 0, flags: x.rp_test_flags() >>> 0 };
+    for (let i = 0; i < 15; i++) out[`r${i}`] = x.rp_core_reg(0, i) >>> 0;
+    const mem = new Uint8Array(x.memory.buffer, x.rp_sram(), 0x42000);
+    const sum = (from, to) => mem.subarray(from - 0x20000000, to - 0x20000000).reduce((h, v) => (Math.imul(h, 31) + v) >>> 0, 0);
+    // (Below the stack pointer, and only there, an exception leaves things.)
+    const sp = out.r13;
+    out.memory = sp > DATA && sp < DATA + 0x1000 ? sum(sp, DATA + 0x1000) + sum(DATA + 0x200, DATA + 0x400) : 0;
+    out.code = inRam ? sum(pc0, pc0 + half.length) : 0;
+    out.faults = x.rp_dbg_read(0, COUNTS + 4, 4);
+    if (useJit) {
+      took += x.rp_dbg_read(0, COUNTS, 4);
+      faulted += out.faults;
+      compiled += jit.stats.blocks + jit.stats.traces;
+    }
+    outs.push(out);
+  }
+  const [a] = outs;
+  if ((a.state & 0xff) === 0 || a.state >> 8 !== 0x200) bad++;
+  outs.slice(1).forEach((b, k) => {
+    const diffs = Object.keys(a).filter((key) => a[key] !== b[key]);
+    if (diffs.length && odd++ < 8)
+      console.log(
+        `FAIL program ${t}, ${k ? 'compiled' : 'interpreted'}, SysTick ${every}: ${diffs
+          .map((key) => `${key} ${a[key].toString(16)} vs ${b[key].toString(16)}`)
+          .join(', ')}`,
+      );
+  });
+}
+console.log(`${M} more (${compiled} blocks and traces, ${took} interrupts, ${faulted} faults), ${odd} mismatches`);
 if (bad) console.log(`${bad} didn't end as they should`);
-process.exitCode = fails || wrong || bad ? 1 : 0;
+process.exitCode = fails || wrong || odd || bad ? 1 : 0;

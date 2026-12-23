@@ -8,8 +8,21 @@ export function compileCore(
   source?: BufferSource | URL | string | Response | WebAssembly.Module,
 ): Promise<WebAssembly.Module>;
 
-/** The flash a UF2 file writes, as blocks of bytes and where each goes; empty if it isn't one for the RP2040. */
-export function uf2Blocks(bytes: Uint8Array): { address: number; data: Uint8Array }[];
+/** The memory a UF2 file writes, as blocks of bytes and where each goes; empty if it isn't one for the RP2040. */
+export function uf2Blocks(bytes: ArrayBufferLike | ArrayBufferView): { address: number; data: Uint8Array }[];
+
+/** Why a core faulted. On the chip each is a HardFault. */
+export interface Fault {
+  /** How many there have been since reset. */
+  count: number;
+  core: 0 | 1;
+  /** The instruction it was at. */
+  pc: number;
+  /** The address it couldn't use: the same as `pc` if it was the instruction itself. */
+  address: number;
+  /** In words, such as "unaligned access". */
+  why: string;
+}
 
 export interface Options {
   /** The 16 KB boot ROM: by default dist/bootrom-b2.bin, the official B2 image. */
@@ -51,8 +64,12 @@ export class RP2040 {
   /** The 2 MB flash, as a live view. After changing it while the chip runs, call flashChanged. */
   readonly flash: Uint8Array;
   flashChanged(offset?: number, length?: number): void;
-  /** Erases the flash, writes a .uf2 into it and resets; returns the number of blocks written. */
-  loadUf2(bytes: Uint8Array): number;
+  /**
+   * Erases the flash, writes a .uf2 into it and resets; returns the number of blocks written. A .uf2 made to run
+   * from RAM is started there and leaves the flash as it is; a reset() after that starts what's in the flash.
+   * Throws if the file isn't a .uf2, isn't for the RP2040, is cut short or doesn't fit.
+   */
+  loadUf2(bytes: ArrayBufferLike | ArrayBufferView): number;
   /** Power-on reset: memory cleared, the flash kept. */
   reset(): void;
 
@@ -88,6 +105,7 @@ export class RP2040 {
    * `pins`, and can drive the pins in `drives`: set(gpio, null) releases a pin, so a device can drive open-drain
    * lines. It adds pull-ups on `pullUp`. On a wire, a low wins; a wire nothing drives follows its pulls, or keeps
    * its level. A change on a `stop` pin halts the chip at that moment, until onLevels has answered.
+   * If connecting it changes a level, onLevels is called before connect returns.
    */
   connect(device: {
     pins?: number;
@@ -100,8 +118,8 @@ export class RP2040 {
   at(timeUs: number, fn: () => void): void;
   /** Tap `i` (0-3) reads a bus off the pins and hands each word to onChange. `select` 31: none. */
   tap(i: number, bus: { mode?: 'serial' | 'i2s' | 'off'; clock?: number; data?: number; select?: number }): void;
-  /** ADC input `channel` (0-3: GP26-29) at `volts`. */
-  adc(channel: number, volts: number): void;
+  /** ADC input `channel` (0-3: GP26-29, 4: the temperature sensor, 0.706 V at 27 °C) at `volts`. */
+  adc(channel: 0 | 1 | 2 | 3 | 4, volts: number): void;
   /** The BOOTSEL button. */
   bootsel(pressed: boolean): void;
 
@@ -115,6 +133,14 @@ export class RP2040 {
   serialRead(): Uint8Array;
   /** What UART `i` has transmitted since the last read. */
   uartRead(i: 0 | 1): Uint8Array;
+
+  /**
+   * What core `core` (0 if left out) is doing. 'waiting' is a WFI or WFE; 'halted' is by halt() or at a BKPT; 'locked
+   * up' is a core that faulted while it was handling a fault, which only a reset gets out of.
+   */
+  status(core?: 0 | 1): 'running' | 'waiting' | 'halted' | 'locked up';
+  /** The last fault since reset, or null: why a program has crashed. */
+  readonly fault: Fault | null;
 
   /** Core `core`'s register `n`, as GDB numbers them: r0-r12, 13 sp, 14 lr, 15 pc, 16 xPSR, 17 MSP, 18 PSP, 19 PRIMASK, 20 CONTROL. */
   reg(core: 0 | 1, n: number): number;

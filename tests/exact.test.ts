@@ -207,6 +207,38 @@ print('-end-')
   expect(wrong.slice(0, 5)).toEqual([]);
 });
 
+it('a part that reads on the rising clock gets what was on the wire just before it, in every SPI mode', async () => {
+  const chip = await RP2040.create({ rom, jit });
+  chip.loadUf2(uf2);
+  chip.usb(true);
+  const got: number[] = [];
+  (chip as any).drain = () => {
+    const x = chip.exports as any;
+    const w = new Uint32Array(x.memory.buffer, x.rp_recs(), x.rp_rec_n() * 8);
+    for (let i = 0; i < w.length; i += 8) if (w[i + 5] === 1) got.push(w[i + 7] & 0xff);
+    x.rp_rec_clear();
+  };
+  chip.run(1_000_000);
+  const sent = [0xa5, 0x01, 0x80, 0x7e, 0xc3, 0xff, 0x00, 0x5b];
+  const send = (polarity: number, phase: number): number[] => {
+    chip.serialWrite(
+      `from machine import Pin, SPI; s = SPI(0, baudrate=1_000_000, polarity=${polarity}, phase=${phase}, sck=Pin(18), mosi=Pin(19), miso=Pin(16))\r`,
+    );
+    chip.run(50_000);
+    // The clock went to its resting level, which can be an edge of its own: the part starts from here, as its select would have it.
+    chip.tap(0, { mode: 'serial', clock: 18, data: 19, select: 31 });
+    got.length = 0;
+    chip.serialWrite(`s.write(bytes([${sent}]))\r`);
+    chip.run(50_000);
+    return got.slice();
+  };
+  expect(send(0, 0), 'mode 0').toEqual(sent);
+  expect(send(1, 1), 'mode 3').toEqual(sent);
+  expect(send(1, 0), 'mode 2').toEqual(sent);
+  // In mode 1 the data changes as the clock rises, so each bit is read one late.
+  expect(send(0, 1).slice(1), 'mode 1').toEqual(sent.slice(1).map((v, i) => ((sent[i] & 1) << 7) | (v >> 1)));
+});
+
 it('slower cores leave the clock, the timers and the peripherals as they are', async () => {
   // A PWM pin, a timer's interrupts and a UART, with the program counting as fast as it can meanwhile.
   const code = `
@@ -280,3 +312,88 @@ send(uctypes.addressof(rows), 2000)`;
     expect(sent.findIndex((w, i) => w !== i % (160 * 8))).toBe(-1);
   }
 }, 60_000);
+
+it('PIO sees the pins one core moves while the other asks PIO what it saw', async () => {
+  const chip = await RP2040.create({ rom, jit });
+  const write = (at: number, code: number[]) => code.forEach((h, i) => chip.write(at + 2 * i, h, 2));
+  chip.loadUf2(uf2);
+  chip.halt(0);
+  chip.halt(1);
+  chip.write(0x4000c000, 0); // everything out of reset
+  // PIO0 counts pulses on GPIO2, down from 0 in x: wait 1; wait 0; jmp x--, 0; the mov and push are forced later.
+  [0x20a0, 0x2020, 0x0040].forEach((ins, i) => chip.write(0x50200048 + 4 * i, ins));
+  chip.write(0x502000cc, 2 << 12); // wrap 2 to 0
+  chip.write(0x502000dc, 2 << 15); // IN_BASE
+  chip.write(0x40014014, 5); // GPIO2: SIO
+  chip.write(0xd0000024, 4, 4, 0); // and an output
+  chip.write(0x50200000, 1);
+  // Core 0 polls PIO's FIFO levels: ldr r1, [r0, #12]; b .-2
+  write(0x20001000, [0x68c1, 0xe7fd]);
+  // Core 1 makes 100 pulses, 900 cycles each way: str r1, [r0, #0x1c] (GPIO_OUT_XOR); movs r2, #225; lsls r2, #1; subs r2, #1; bne; subs r3, #1; bne; b .
+  write(0x20002000, [0x61c1, 0x22e1, 0x0052, 0x3a01, 0xd1fd, 0x3b01, 0xd1f8, 0xe7fe]);
+  chip.setReg(0, 0, 0x50200000);
+  chip.setReg(1, 0, 0xd0000000);
+  chip.setReg(1, 1, 4);
+  chip.setReg(1, 3, 200);
+  for (const core of [0, 1] as const) {
+    chip.setReg(core, 19, 1);
+    chip.setReg(core, 15, 0x20001000 + 0x1000 * core);
+    chip.halt(core, false);
+  }
+  chip.runCycles(400_000);
+  chip.write(0x502000d8, 0xa0c1); // mov isr, x
+  chip.write(0x502000d8, 0x8000); // push
+  expect(-chip.read(0x50200020) >>> 0).toBe(100);
+});
+
+it('PIO sees its own pins at every moment, whatever a core does to others meanwhile', async () => {
+  const chip = await RP2040.create({ rom, jit });
+  chip.loadUf2(uf2);
+  chip.halt(0);
+  chip.halt(1);
+  chip.write(0x4000c000, 0);
+  // State machine 0: a square wave of 64 cycles on GPIO2. Machine 1 counts its pulses, down from 0 in x.
+  [0xff01, 0xff00, 0x20a0, 0x2020, 0x0042].forEach((ins, i) => chip.write(0x50200048 + 4 * i, ins));
+  chip.write(0x502000cc, 1 << 12); // wrap 1 to 0
+  chip.write(0x502000dc, (1 << 26) | (2 << 5)); // SET: one pin from GPIO2
+  chip.write(0x502000d8, 0xe081); // set pindirs, 1
+  chip.write(0x502000e4, (4 << 12) | (2 << 7)); // wrap 4 to 2
+  chip.write(0x502000f4, 2 << 15); // IN_BASE
+  chip.write(0x502000f0, 2); // jmp 2
+  chip.write(0x40014014, 6); // GPIO2: PIO0
+  chip.write(0x4001401c, 5); // GPIO3: SIO
+  chip.write(0xd0000024, 8, 4, 0);
+  // Core 0 toggles GPIO3: str r1, [r0, #0x1c]; b .-2
+  [0x61c1, 0xe7fd].forEach((h, i) => chip.write(0x20001000 + 2 * i, h, 2));
+  chip.setReg(0, 0, 0xd0000000);
+  chip.setReg(0, 1, 8);
+  chip.setReg(0, 19, 1);
+  chip.setReg(0, 15, 0x20001000);
+  const edges: number[] = [];
+  chip.watch((1 << 2) | (1 << 3));
+  chip.onChange = (c) => edges.push(c.timeUs);
+  chip.write(0x50200000, 3);
+  chip.halt(0, false);
+  chip.runCycles(64_000);
+  chip.write(0x502000f0, 0xa0c1); // mov isr, x
+  chip.write(0x502000f0, 0x8000); // push
+  const count = -chip.read(0x50200024) >>> 0;
+  expect(Math.abs(count - 1000)).toBeLessThan(2);
+  expect(edges.every((t, i) => !i || t >= edges[i - 1])).toBe(true); // told in order
+});
+
+it('the time never jumps, a cycle at a time through a program setting up its clocks', async () => {
+  const chip = await RP2040.create({ rom, jit });
+  chip.loadUf2(uf2);
+  let [was, most, least] = [0, 0, 0];
+  for (let i = 0; i < 120_000; i++) {
+    chip.exports.rp_run(1);
+    const now = chip.timeUs;
+    most = Math.max(most, now - was);
+    least = Math.min(least, now - was);
+    was = now;
+  }
+  expect(chip.clockHz).toBeGreaterThan(100e6); // it got through that
+  expect(most).toBeLessThan(1);
+  expect(least).toBeGreaterThan(-1);
+});

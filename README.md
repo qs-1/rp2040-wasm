@@ -1,125 +1,145 @@
 # rp2040-wasm
 
-An RP2040, the Raspberry Pi Pico's chip, emulated in C and built to WebAssembly. Both Cortex-M0+ cores, the
-peripherals, the flash, and a USB host that opens a CDC device's serial port. It runs unmodified firmware (.uf2),
-MicroPython and a port of Doom among them.
+An emulator of the RP2040, the chip on the Raspberry Pi Pico, written in C and compiled to WebAssembly. It runs
+.uf2 files as they are, in Node or a browser. You load one, run it for a stretch of the chip's own time, and look at
+what it printed and did to its pins.
 
-- **Fast.** On one CPU-bound loop in SRAM (`npm run bench`, Node 24) it runs about 125 MIPS interpreted and
-  800 MIPS with the JIT (`src/jit.mjs`, which compiles hot Thumb code to WebAssembly). rp2040js runs the same
-  loop at 20 MIPS. A real RP2040 core at 125 MHz runs up to 125 MIPS. Real code gains less from the JIT: MicroPython
-  in a busy Python loop (`npm run bench:micropython`) runs at about 0.6× real time interpreted and 2.2× with the
-  JIT, counting exactly the same number of loops either way. On rp2040js the same loop runs at 0.15× real time, and
-  does 7 to 25 times fewer loops a second. A program waiting on a timer or an interrupt costs almost nothing: MicroPython idle at
-  its prompt runs thousands of times faster than real time.
-- **Timed.** Peripherals run on a scheduler counted in clk_sys cycles: the clock tree, PLLs and dividers, the timer,
-  UART, SPI and I2C (controller and target), PWM, ADC, PIO, DMA, USB and the RTC. The SIO's divider and
-  interpolators are there too.
-- **Checked.** rp2040js's CPU, SIO and PIO tests run unchanged against it, and its other peripheral tests run
-  rewritten for it. Where the two disagree the RP2040 datasheet decides (see Tests below). What the core does to go
-  faster (skipping the rounds of loops that only wait, working out SPI words when they're looked at) is tested to
-  change nothing a program or a circuit could see.
+## Example
 
-## Use
+```sh
+npm install rp2040-wasm
+```
+
+With MicroPython's .uf2 for the Pico ([download](https://micropython.org/download/RPI_PICO/)):
 
 ```js
 import { readFileSync } from 'node:fs';
 import { RP2040 } from 'rp2040-wasm';
 
 const chip = await RP2040.create();
-chip.loadUf2(readFileSync('blink.uf2'));
-chip.usb(true); // plugged into a computer that opens its serial port
-chip.run(1_000_000); // a second of chip time
+chip.loadUf2(readFileSync('RPI_PICO.uf2'));
+chip.usb(true); // plug it into a computer that opens its serial port
+chip.run(1_000_000); // microseconds, so one second
+
+chip.serialWrite('from machine import Pin; Pin(15, Pin.OUT).on(); print(6 * 7)\r');
+chip.run(100_000);
+
 console.log(new TextDecoder().decode(chip.serialRead()));
+console.log('GPIO15 is', (chip.pins.out >> 15) & 1);
 ```
 
-`node examples/run-uf2.mjs program.uf2 [seconds]` runs a .uf2 and prints its USB serial and UART0 output.
-Typing goes to the USB serial port. `node examples/i2c-sensor.mjs` has MicroPython read a temperature sensor
-written in JavaScript.
+This prints MicroPython's banner, the line typed at its prompt, 42, and `GPIO15 is 1`.
 
-### Devices (`src/devices.mjs`)
+Two more are in `examples/`. `node examples/run-uf2.mjs program.uf2 [seconds]` runs a .uf2 in the terminal, and
+`node examples/i2c-sensor.mjs` has MicroPython read a temperature sensor written in JavaScript.
 
-Simulated parts for a program to talk to: an I2C target, a register file on I2C, an SPI target in any of the four
-modes, and the far end of a UART.
+With a bundler, pass the core and the boot ROM by URL. In Vite:
 
 ```js
-import { i2cRegisters, spiDevice, uartDevice } from 'rp2040-wasm/devices';
+import core from 'rp2040-wasm/rp2040.wasm?url';
+import rom from 'rp2040-wasm/bootrom-b2.bin?url';
 
-const sensor = i2cRegisters(chip, { scl: 5, sda: 4, address: 0x48 });
-sensor.registers[0] = 0x19; // what the program reads from register 0
-
-spiDevice(chip, { sck: 18, mosi: 19, miso: 16, cs: 17, mode: 0, onByte: (b) => b ^ 0xff });
-
-const uart = uartDevice(chip, { tx: 0, rx: 1, baud: 115200, onByte: (b) => console.log(b) });
-uart.write('hello');
+const chip = await RP2040.create({ core, rom });
 ```
 
-They work on the wires, edge by edge, as the real parts do, so they answer the chip's I2C, SPI and UART blocks,
-PIO programs and bit-banged code alike. A device built on `connect` and `at` does the same; the ones in
-`src/devices.mjs` are about 230 lines in all. Each edge a device must answer stops the chip and comes back to
-JavaScript, so this suits sensors, flash commands and serial traffic. For a bus that only carries data out at high
-speed, such as a display's SPI, `tap` hands over whole words instead.
+## What you can do with a chip
 
-The chip's boot ROM, Raspberry Pi's official B2 image, comes as `dist/bootrom-b2.bin`, apart from the core and under
-its own licence (NOTICE.md). `create()` loads both from beside the package. With a bundler, pass their URLs as
-`core` and `rom`: in Vite, `import coreUrl from 'rp2040-wasm/rp2040.wasm?url'` and
-`import romUrl from 'rp2040-wasm/bootrom-b2.bin?url'`.
-
-### API (`src/index.d.mts`)
+`src/index.d.mts` documents every method. The main ones:
 
 | | |
 | --- | --- |
-| `RP2040.create({ core?, rom?, jit? })` | A chip. `jit` defaults to true. |
-| `loadUf2(bytes)`, `flash`, `flashChanged()` | Writes a .uf2 into the 2 MB flash and resets the chip. `flash` is a live view of the flash. |
-| `reset()` | Power-on reset. |
-| `run(us)`, `runCycles(n)` | Runs the chip on, by its own time or by clk_sys cycles. |
-| `timeUs`, `cycles`, `clockHz` | The chip's clock. |
-| `cpuSpeed` | 1 is the chip. At 0.5 the cores get through half as much, while the clock, the timers and the peripherals keep their time: for a host that can't keep up with a heavy program but should run it by the real clock. |
-| `pins` | `{ out, oe, in, pullUp, pullDown }`: one bitmask each, bit n for GPIO n. |
-| `drive(mask, levels)` | Pins the host drives. |
-| `connect(device)`, `at(timeUs, fn)`, `wires` | Devices on the pins: what each drives, its pull-ups, the pins it must answer on, and callbacks at chip times. The wires resolve as they do on a board: a low wins, and a pin nothing drives follows its pulls. |
-| `watch(mask, stop?)`, `onChange` | Reports each change on the watched pins, with its time in µs. A change on a `stop` pin ends the chip's run at that moment, so the host can answer before the chip reads the pin again. |
-| `tap(i, { mode, clock, data, select })` | Reads a serial (SPI-style) or I2S bus off the pins and reports whole words through `onChange`, for devices that only need the data. |
-| `adc(ch, volts)`, `bootsel(pressed)` | Analogue inputs (GP26–29) and the BOOTSEL button. |
-| `usb(plugged)`, `serialOpen`, `serialWrite(data)`, `serialRead()` | The USB cable and the CDC serial port. |
-| `uartRead(i)` | What UART0/1 has transmitted. Its TX pin carries the same bytes bit by bit. |
-| `reg`, `setReg`, `halt`, `step`, `read`, `write` | Debug access: registers (numbered as GDB numbers them), single steps, and the bus as either core sees it. |
-| `exports` | The core's own exports (`native/chip/host.c`). |
+| `loadUf2(bytes)`, `flash`, `reset()` | Load a program and start it. A file that can't run throws an error saying why. |
+| `run(us)`, `runCycles(n)`, `timeUs`, `at(timeUs, fn)` | Run it, and call something at a given time. |
+| `usb(on)`, `serialWrite(data)`, `serialRead()`, `uartRead(0)` | The USB serial port, and what the UARTs send. |
+| `pins`, `drive(mask, levels)`, `adc(channel, volts)`, `bootsel(on)` | The pins, the analogue inputs and the BOOTSEL button. |
+| `watch(mask)`, `onChange` | Hear of each change on some pins, with its time. |
+| `connect(device)`, `tap(i, bus)` | Put a device on the pins, or read whole words off an SPI or I2S bus. |
+| `status(core)`, `fault`, `reg`, `step`, `read`, `write` | See why a program stopped, and debug it. |
 
-## Build
+`rp2040-wasm/devices` has an I2C device, an I2C device made of registers, an SPI device and the far end of a UART:
 
-`npm run build` compiles `native/rp2040.c` (the chip files in `native/chip/` are included into it) to
-`dist/rp2040.wasm`. It needs Zig's clang: set `ZIG` to a zig executable, or install `pip install ziglang`.
-The build is deterministic. `--rom dist/bootrom-b2.bin` also builds a core with the ROM inside,
-`dist/rp2040-rom.wasm`. `node scripts/fetch-bootrom.mjs` downloads the ROM from Raspberry Pi's release and checks
-it matches `dist/bootrom-b2.bin`.
+```js
+import { i2cRegisters } from 'rp2040-wasm/devices';
 
-## Tests
+const sensor = i2cRegisters(chip, { sda: 4, scl: 5, address: 0x48 });
+sensor.registers[0] = 0x19; // what the program reads from register 0
+```
 
-`npm test` (`npm run test:jit` runs every single step as a compiled block), `npm run fuzz` (compiled code
-against the interpreter, on random Thumb blocks and whole random programs) and `npm run typecheck`.
+They work on the pins, so they answer the chip's own I2C, SPI and UART, PIO programs, and code that moves the pins
+itself.
 
-- `tests/rp2040js/`: rp2040js's tests at v1.4.3, fetched by `sync.mjs`. The instruction, SIO and PIO specs run
-  as written, through `driver.ts`. The core, timer, PWM, DMA, clocks and UART specs are rewritten in
-  `adapted/` to use registers, pins and chip time instead of rp2040js's internals.
-- `tests/datasheet.test.ts`: one check for each bug those tests found, against the datasheet.
-- `tests/firmware.test.ts`: MicroPython boots, answers over USB serial, runs a thread on core 1, blinks a pin
-  and reads the ADC.
-- `tests/devices.test.ts`: each device against MicroPython's own drivers: hardware I2C (100 and 400 kHz),
-  SoftI2C, hardware SPI, SoftSPI and a by-the-book bit-banged master in all four modes, and both the UART block
-  and a PIO UART.
+## What it emulates
 
-Where this core and rp2040js disagree, each rp2040js test is kept as `it.fails`:
+- Both Cortex-M0+ cores: every instruction, interrupts and their priorities, SysTick, sleep, and HardFaults.
+- PIO, DMA, the timer, PWM, the ADC, UART, SPI, I2C (both ends), the RTC, the watchdog and the resets.
+- The SIO: the FIFOs between the cores, spinlocks, the divider and the interpolators.
+- The clocks: oscillators, PLLs and dividers, so changing the clock changes what runs from it.
+- 2 MB of flash, through the chip's own boot ROM, so programs can erase and write it. Programs made to run from RAM too.
+- USB as a device, with a computer at the other end that opens a serial port (CDC).
 
-| Test | Here | rp2040js |
-| --- | --- | --- |
-| DBG_PADOUT (3 tests) | All 32 bits, as the datasheet lists them. | Only GPIO 0–29. |
-| OUT EXEC on a disabled state machine | The instruction runs on the machine's next clock. | It runs at once. |
-| TXSTALL after PULL | No flag: the test's PULL is non-blocking, because rp2040js's assembler inverts the Block bit, and TXSTALL is set only for a blocking PULL (datasheet 3.4.7). | Flag set. |
+An instruction takes the number of cycles the datasheet gives. These things aren't emulated:
 
-Other differences: rp2040js starts clk_sys at 125 MHz, but the chip starts on the ring oscillator. It treats UDF
-as a breakpoint, but ARMv6-M makes it a HardFault. It clears a pending interrupt when the interrupt's line
-drops, but the NVIC keeps it pending. And it runs only core 0.
+- Waiting for the flash, and for a RAM bank something else is using. Code that misses the flash cache a lot runs
+  faster here than on a Pico.
+- The cores in exact step. They take turns of up to 2048 cycles (16 µs at 125 MHz), so one can see what the other
+  wrote to RAM that much late.
+- Instant answers to PIO. What a PIO program does to a `stop` pin (see `connect`) reaches the device up to 128 cycles
+  late.
+- USB as a host, and USB devices other than a serial port.
+- The memory protection unit, dormant mode, the clock output pins, the flash cache's counters, SPI's TI and
+  Microwire formats, and IrDA.
+- The Pico W's radio, more than 2 MB of flash, and the RP2350 (Pico 2).
 
-Known gaps: past 2 MB the flash reads 0, where a real 2 MB chip repeats its contents. PIO's OUT_STICKY isn't
-modelled. An SVC while PRIMASK is set doesn't escalate to HardFault. A UF2 that loads only into RAM (`no_flash`)
-doesn't run. The USB controller works only as a device.
+The tests compare it with the documents and with rp2040js, not with a real chip. Besides MicroPython it has been tried
+with about 60 of Raspberry Pi's [C examples](https://github.com/raspberrypi/pico-examples). One of them,
+`pio_i2c_bus_scan`, stops at the second address it tries. That follows from the datasheet's description of autopull, but
+whether a real chip does the same isn't known.
+
+## Speed
+
+On a laptop's processor from 2016 (Intel Core i7-7500U), in Node 24:
+
+| | Interpreted | Compiled (default) | rp2040js 1.4.3 |
+| --- | --- | --- | --- |
+| A loop of arithmetic, in millions of instructions a second | 120 | 830 | 20 |
+| MicroPython counting in a loop, against a real 125 MHz chip's time | 1.0× | 3.1× | 0.15× |
+
+"Compiled" is `src/jit.mjs`, which turns the code that runs most into WebAssembly as the program goes. The results
+are the same either way; `RP2040.create({ jit: false })` turns it off. A program that waits costs little: MicroPython
+at its prompt runs about 3000 times faster than real time.
+
+`npm run bench` and `npm run bench:micropython` measure this. They compare with rp2040js once `npm test` has fetched
+it.
+
+## Building and testing
+
+```sh
+npm ci
+npm test              # fetches rp2040js's tests the first time
+npm run test:jit      # the same, with every instruction compiled
+npm run fuzz          # random programs, compiled against interpreted
+npm run typecheck
+npm run build         # native/ to dist/rp2040.wasm
+```
+
+Building needs [Zig](https://ziglang.org/) 0.17 for its C compiler: `pip install ziglang`, or set `ZIG` to a zig
+executable. `dist/rp2040.wasm` is in the repository, so you only need this to change the C.
+
+The tests are:
+
+- `tests/thumb.test.ts`: every 16-bit instruction, and the 32-bit ones, against a second description of them written
+  from Arm's manual: registers, flags, memory, faults and cycles.
+- `tests/exceptions.test.ts`, `tests/datasheet.test.ts`, `tests/pwm.test.ts`: interrupts and faults, and the
+  peripherals, against Arm's manual and the RP2040 datasheet.
+- `tests/exact.test.ts`: what the core skips or puts off to go faster changes nothing a program could see.
+- `tests/firmware.test.ts`, `tests/devices.test.ts`, `tests/api.test.ts`: MicroPython, the devices, and the
+  JavaScript around the core.
+- `tests/rp2040js/`: [rp2040js](https://github.com/wokwi/rp2040js)'s own tests, run against this core. Where the two
+  disagree, the test is marked as expected to fail and says why.
+
+## Licences
+
+The code is under the MIT licence (`LICENSE`). The chip's boot ROM, `dist/bootrom-b2.bin`, comes with the package and
+is Raspberry Pi's. Most of it is under the BSD 3-clause licence, and its floating-point library, by Mark Owen, is
+under the GPL version 2. `NOTICE.md` has the terms, and those of rp2040js's tests and the MicroPython build the
+tests use.

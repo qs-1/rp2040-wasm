@@ -26,11 +26,20 @@ static void peri_reset(int bit) {
       pins_refresh();
       inputs_refresh();
       break;
-    case 6: memset(qspi_ctrl, 0, sizeof qspi_ctrl); break;
+    case 1:  // BUSCTRL: PERFSEL0 to 3
+      memset(&apb[0x30000 >> 2], 0, 0x28);
+      for (u32 r = 0x0c; r <= 0x24; r += 8) apb[(0x30000 + r) >> 2] = 0x1f;
+      break;
+    case 6:
+      for (int i = 0; i < 6; i++) qspi_ctrl[i] = 0x1f;
+      break;
     case 8:
       pads_reset();
       pins_refresh();
       inputs_refresh();
+      break;
+    case 9:  // PADS_QSPI: VOLTAGE_SELECT, SCLK, SD0 to 3, SS
+      for (u32 r = 0; r < 7; r++) apb[(0x20000 >> 2) + r] = !r ? 0 : r == 1 ? 0x56 : r == 6 ? 0x5a : 0x52;
       break;
     case 10: pio_reset_block(0); break;
     case 11: pio_reset_block(1); break;
@@ -47,6 +56,11 @@ static void peri_reset(int bit) {
     case 15: rtc_reset(); break;
     case 16: spi_reset(0); break;
     case 17: spi_reset(1); break;
+    case 18:  // SYSCFG: PROC_CONFIG and DBGFORCE
+      memset(&apb[0x04000 >> 2], 0, 0x1c);
+      apb[0x04008 >> 2] = 0x10000000;
+      apb[0x04014 >> 2] = 0x66;
+      break;
     case 21: timer_reset(); break;
     case 22: uart_reset(0); break;
     case 23: uart_reset(1); break;
@@ -75,6 +89,8 @@ static void reset_request(int kind) {
 
 static void chip_reset(int power_on) {
   Core *saved = cur;
+  // The regulator, the brown-out detector and what the last chip-level reset was (HAD_POR) outlast other resets.
+  u32 vreg = power_on ? 0xb1 : apb[0x64000 >> 2], bod = power_on ? 0x91 : apb[0x64004 >> 2], had = power_on ? 0x100 : apb[0x64008 >> 2];
   cur = 0;
   when = now;
   memcpy(rom, BOOTROM, ROM_SIZE);
@@ -91,6 +107,11 @@ static void chip_reset(int power_on) {
   memset(code_page, 0, sizeof code_page);
   memset(dxip, 0, sizeof dxip);
   memset(apb, 0, sizeof apb);
+  apb[0x64000 >> 2] = vreg;
+  apb[0x64004 >> 2] = bod;
+  apb[0x64008 >> 2] = had;
+  apb[0x60000 >> 2] = 0xaa0;  // ROSC CTRL and PHASE
+  apb[0x60014 >> 2] = 8;
   memset(ahb_misc, 0, sizeof ahb_misc);
   for (int e = 0; e < EV_N; e++) ev_at[e] = ~0ull;
   ev_first = ~0ull;
@@ -100,10 +121,9 @@ static void chip_reset(int power_on) {
   gpio_out = gpio_oe = 0;
   resets_reset = 0x01ffffff;
   psm_frce_off = 0;
-  wd_ctrl = 0;
+  wd_ctrl = 7u << 24;
   wd_tick = 0x200;
   clocks_reset();
-  memset(qspi_ctrl, 0, sizeof qspi_ctrl);
   ssi_reset();
   fl_end();
   xip_ctrl = 3;
@@ -173,7 +193,8 @@ static void uart_tap(int i, u32 byte) {
 
 // Cores take turns of at most this many cycles, so the two stay close in time.
 #define QUANTUM 2048
-// With PIO driving pins the circuit watches, it's caught up this often.
+// This often with PIO driving pins the circuit watches; or reading pins while both cores run, since one that asks PIO
+// for its results takes it to its own time, past what the other has yet to do to the pins.
 #define QUANTUM_PIO 128
 
 static u32 pio_watched(void) {
@@ -211,7 +232,8 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
       if (c->state == SLEEP_WFI || c->state == SLEEP_WFE) wake_check(c);
       if (c->state == RUN && c->cycles < awake) awake = slowed && c->cycles > now ? c->cycles : now;
     }
-    if (pio_watched()) awake = now + QUANTUM_PIO;
+    u32 both = cores[0].state == RUN && cores[1].state == RUN;
+    if (pio_watched() || (both && pio_reads())) awake = now + QUANTUM_PIO;
     else if (awake != ~0ull) awake += QUANTUM;
     if (awake < end) end = awake;
     if (ev_first < end) end = ev_first;
@@ -239,7 +261,7 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
     }
     now = slice_end;
     for (int i = 0; i < 2; i++) systick_upto(&cores[i], now);
-    if (now - time_base_cycles > 0x100000000ull) rebase_time(now);
+    if (now > time_base_cycles + 0x100000000ull) rebase_time(now);
   }
   // Everything due by now has happened, and PIO is caught up.
   cur = 0;
@@ -302,7 +324,7 @@ static u64 read_stable_until(u32 a, u64 t) {
   switch (base) {
     case 0x40054000u:
       // TIMERAWH, TIMERAWL; TIMEHR/TIMELR latch, so they're left alone.
-      if (r == 0x24 || r == 0x28) {
+      if ((r == 0x24 || r == 0x28) && !timer_paused) {
         u64 us = cycles_to_us(t);
         return r == 0x28 ? us_to_cycles(us + 1) : timer_at(((us + timer_skew) | 0xffffffffull) + 1);
       }
@@ -411,7 +433,7 @@ EXPORT(rp_reset) void rp_reset(void) {
   time_base_us = 0;
   timer_skew = 0;
   clk_sys_hz = 0;
-  bad_count = bad_addr = bad_pc = 0;
+  bad_count = bad_addr = bad_pc = fault.n = 0;
   total_instructions = 0;
   rec_n = 0;
   stop_flags = 0;
@@ -444,6 +466,10 @@ EXPORT(rp_resets) u32 rp_resets(void) { return reset_count; }
 EXPORT(rp_core_pc) u32 rp_core_pc(int i) { return cores[i & 1].pc; }
 EXPORT(rp_core_reg) u32 rp_core_reg(int i, int r) { return cores[i & 1].r[r & 15]; }
 EXPORT(rp_core_state) u32 rp_core_state(int i) { return (u32)cores[i & 1].state | (cores[i & 1].halt_reason << 8) | (cores[i & 1].ipsr << 24); }
+// What a core faulted for last (0 how often any has, 1 the core, 2 its pc, 3 the address, 4 why: FAULT_*).
+EXPORT(rp_fault) u32 rp_fault(int k) {
+  return k == 0 ? fault.n : k == 1 ? fault.core : k == 2 ? fault.pc : k == 3 ? fault.addr : fault.why;
+}
 EXPORT(rp_bad_count) u32 rp_bad_count(void) { return bad_count; }
 EXPORT(rp_bad_addr) u32 rp_bad_addr(void) { return bad_addr; }
 EXPORT(rp_bad_pc) u32 rp_bad_pc(void) { return bad_pc; }
@@ -486,9 +512,9 @@ EXPORT(rp_pin_oe) u32 rp_pin_oe(void) { return pin_oe; }
 EXPORT(rp_pin_in) u32 rp_pin_in(void) { return pin_in; }
 EXPORT(rp_pull_up) u32 rp_pull_up(void) { return pad_pu; }
 EXPORT(rp_pull_down) u32 rp_pull_down(void) { return pad_pd; }
-// Input `ch` (0-3: GP26-29) is at `v0` volts now, heading for `vinf` at `rate` per second.
+// Input `ch` (0-3: GP26-29, 4: the temperature sensor) is at `v0` volts now, heading for `vinf` at `rate` per second.
 EXPORT(rp_adc_input) void rp_adc_input(int ch, double v0, double vinf, double rate) {
-  if (ch < 0 || ch > 3) return;
+  if (ch < 0 || ch > 4) return;
   adc_v0[ch] = v0;
   adc_vinf[ch] = vinf;
   adc_rate[ch] = rate;
@@ -553,7 +579,7 @@ EXPORT(rp_dbg_set) void rp_dbg_set(int i, int k, u32 v) {
   Core *c = &cores[i & 1];
   switch (k) {
     case 13: c->r[13] = v & ~3u; break;
-    case 15: c->pc = v & ~1u; break;
+    case 15: c->pc = v & ~1u; c->no_thumb = 0; break;
     case 16: set_flags_from_xpsr(c, v); c->ipsr = v & 0x3f; break;
     case 17: if (using_psp(c)) c->msp = v & ~3u; else c->r[13] = v & ~3u; break;
     case 18: if (using_psp(c)) c->r[13] = v & ~3u; else c->psp = v & ~3u; break;
@@ -591,6 +617,7 @@ EXPORT(rp_dbg_read) u32 rp_dbg_read(int i, u32 a, int size) {
   when = now;
   u32 v = size == 1 ? rd8(a) : size == 2 ? rd16(a & ~1u) : rd32(a & ~3u);
   cur = 0;
+  bus_error = 0;
   return v;
 }
 EXPORT(rp_dbg_write) void rp_dbg_write(int i, u32 a, u32 v, int size) {
@@ -600,4 +627,5 @@ EXPORT(rp_dbg_write) void rp_dbg_write(int i, u32 a, u32 v, int size) {
   else if (size == 2) wr16(a & ~1u, v);
   else wr32(a & ~3u, v);
   cur = 0;
+  bus_error = 0;
 }

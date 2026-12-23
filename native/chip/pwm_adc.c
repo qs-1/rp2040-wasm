@@ -32,7 +32,9 @@ static u32 pwm_period(Pwm *p) {
 
 static double pwm_k(Pwm *p, u64 t) {
   if (!pwm_on(p) || !pwm_free(p) || t <= p->t0) return p->k0;
-  return p->k0 + (double)(t - p->t0) / pwm_tick(p);
+  // On the cycle a tick starts on, the sum can come out a hair below it.
+  double k = p->k0 + (double)(t - p->t0) / pwm_tick(p), whole = __builtin_floor(k + 1e-6);
+  return k < whole ? whole : k;
 }
 
 static u32 pwm_ctr_of(Pwm *p, double k) {
@@ -175,7 +177,7 @@ static void pwm_event(u64 t) {
   pins_refresh();
   update_irqs();
   dma_kick();
-  pwm_schedule(t + 1);
+  pwm_schedule(t);
 }
 
 // Counting or gating by the B pin.
@@ -270,10 +272,12 @@ static void pwm_write(u32 r, u32 v) {
         pwm_put(p, v & 0xffff, t);
         break;
       case 0x0c:
+        pwm_rebase(p, t);  // a wrap it's past already brings in the old value, not this one
         p->cc = v;
         if (!pwm_on(p)) p->cc_live = v;
         break;
       case 0x10:
+        pwm_rebase(p, t);
         p->top = v & 0xffff;
         if (!pwm_on(p)) pwm_retop(p, t);
         break;
@@ -308,14 +312,17 @@ static void pwm_reset(void) {
 
 // What's on each input, from the host: the voltage when it was given, where it's
 // heading and how fast (1 / its time constant), so a capacitor still charging is
-// read right at the moment of each conversion. Input 4 is the temperature sensor.
-static double adc_v0[5], adc_vinf[5], adc_rate[5];
+// read right at the moment of each conversion. Input 4 is the temperature sensor: 0.706 V at 27 °C (4.9.5).
+static double adc_v0[5] = {0, 0, 0, 0, 0.706}, adc_vinf[5], adc_rate[5];
 static u64 adc_at[5];
 static double adc_vref = 3.3;
 
 static u32 adc_cs, adc_result, adc_fcs, adc_div, adc_inte, adc_intf;
-static u16 adc_fifo[4];
+#define ADC_FIFO 8
+static u16 adc_fifo[ADC_FIFO];
 static u32 adc_fh, adc_fn;
+// How many samples it takes for an interrupt or a DMA request (FCS.THRESH). None would be always; it's taken as one.
+static u32 adc_thresh(void) { return (adc_fcs >> 24) & 15 ? (adc_fcs >> 24) & 15 : 1; }
 static u64 adc_done_at = ~0ull;
 
 static double fexp(double x) {
@@ -336,29 +343,26 @@ static double fexp(double x) {
 }
 
 static double adc_volts(int ch, u64 t) {
-  if (ch == 4) return 0.706;  // the sensor at 27 °C
   double dt = t > adc_at[ch] ? (double)(t - adc_at[ch]) / hz_eff() : 0;
   if (adc_rate[ch] <= 0 || dt <= 0) return adc_v0[ch];
   return adc_vinf[ch] + (adc_v0[ch] - adc_vinf[ch]) * fexp(-dt * adc_rate[ch]);
 }
 
-static u32 adc_level(void) { return adc_fn; }
-static u32 adc_irq(void) {
-  u32 raw = adc_fn >= ((adc_fcs >> 24) & 15) && ((adc_fcs >> 24) & 15) ? 1 : 0;
-  return ((raw & adc_inte) | adc_intf) & 1;
-}
+static u32 adc_raw(void) { return adc_fn >= adc_thresh(); }
+static u32 adc_irq(void) { return ((adc_raw() & adc_inte) | adc_intf) & 1; }
 
-static u64 adc_conv_cycles(void) { return sys_cycles(96, clk_hz[CK_ADC] ? clk_hz[CK_ADC] : 48000000); }
-
-static void adc_start(u64 t) {
-  adc_cs &= ~(1u << 8);  // not ready
-  u64 gap = adc_conv_cycles();
-  if (adc_cs & 8) {
-    // Free-running: one conversion each 1 + INT + FRAC/256 clk_adc cycles, at least 96.
-    double every = 1 + (adc_div >> 8) + (adc_div & 0xff) / 256.0;
-    if ((adc_div >> 8) && every > 96) gap = sys_cycles((u64)every, clk_hz[CK_ADC] ? clk_hz[CK_ADC] : 48000000);
+// A conversion takes 96 cycles of clk_adc. Free-running (START_MANY), one is asked for each 1 + INT + FRAC/256 cycles,
+// and not heeded while the last is still going on. `adc_due` is when the one under way is done, to a fraction of a
+// cycle of clk_sys, so the rate stays right in the long run.
+static double adc_due;
+static void adc_start(double from) {
+  double n = 96, hz = clk_hz[CK_ADC] ? clk_hz[CK_ADC] : 48000000;
+  if ((adc_cs & 8) && adc_div >> 8) {
+    double every = 1 + adc_div / 256.0;
+    n = every * (every >= 96 ? 1 : (u32)((96 + every - 1.0 / 256) / every));
   }
-  adc_done_at = t + gap;
+  adc_due = from + n * hz_eff() / hz;
+  adc_done_at = (u64)(adc_due + 0.5);
   ev_set(EV_ADC, adc_done_at);
 }
 
@@ -369,10 +373,9 @@ static void adc_event(u64 t) {
   if (code < 0) code = 0;
   if (code > 4095) code = 4095;
   adc_result = (u32)code;
-  adc_cs |= 1u << 8;  // ready
   if (adc_fcs & 1) {
     u32 val = (adc_fcs & 2) ? adc_result >> 4 : adc_result;
-    if (adc_fn < 4) adc_fifo[(adc_fh + adc_fn++) & 3] = (u16)val;
+    if (adc_fn < ADC_FIFO) adc_fifo[(adc_fh + adc_fn++) % ADC_FIFO] = (u16)val;
     else adc_fcs |= 1u << 11;  // overflow
   }
   // Round robin: the next input in the mask.
@@ -387,7 +390,7 @@ static void adc_event(u64 t) {
     }
   }
   adc_done_at = ~0ull;
-  if ((adc_cs & 8) && (adc_cs & 1)) adc_start(t);
+  if ((adc_cs & 8) && (adc_cs & 1)) adc_start(adc_due);
   else ev_set(EV_ADC, ~0ull);
   update_irqs();
   dma_kick();
@@ -395,16 +398,16 @@ static void adc_event(u64 t) {
 
 static u32 adc_read(u32 r) {
   switch (r) {
-    case 0x00: return (adc_cs & ~(1u << 8)) | ((adc_cs & 1) && adc_done_at == ~0ull ? 1u << 8 : 0);
+    case 0x00: return adc_cs | ((adc_cs & 1) && adc_done_at == ~0ull ? 1u << 8 : 0);  // READY
     case 0x04: return adc_result;
     case 0x08:
-      return (adc_fcs & 0x0f000e0f) | (adc_fn ? 0 : 1u << 8) | (adc_fn >= 4 ? 1u << 9 : 0) | (adc_fn << 16);
+      return (adc_fcs & 0x0f000c0f) | (adc_fn ? 0 : 1u << 8) | (adc_fn >= ADC_FIFO ? 1u << 9 : 0) | (adc_fn << 16);
     case 0x0c: {
       if (!adc_fn) {
         if (!peeking) adc_fcs |= 1u << 10;  // underflow
         return 0;
       }
-      u32 v = adc_fifo[adc_fh & 3];
+      u32 v = adc_fifo[adc_fh % ADC_FIFO];
       if (!peeking) {
         adc_fh++;
         adc_fn--;
@@ -414,7 +417,7 @@ static u32 adc_read(u32 r) {
       return v;
     }
     case 0x10: return adc_div;
-    case 0x14: return adc_fn >= ((adc_fcs >> 24) & 15) && ((adc_fcs >> 24) & 15) ? 1 : 0;
+    case 0x14: return adc_raw();
     case 0x18: return adc_inte;
     case 0x1c: return adc_intf;
     case 0x20: return adc_irq();
@@ -426,10 +429,9 @@ static void adc_write(u32 r, u32 v) {
   u64 t = access_cycles();
   switch (r) {
     case 0x00: {
-      u32 was = adc_cs;
-      adc_cs = (adc_cs & (1u << 8)) | (v & 0x1f700b);
-      if (v & 4) adc_start(t);
-      if ((v & 8) && !(was & 8) && adc_done_at == ~0ull) adc_start(t);
+      adc_cs = v & 0x1f700b;
+      // Starting has no effect on a conversion that's under way.
+      if ((v & 12) && adc_done_at == ~0ull) adc_start(t);
       if (!(v & 1)) {
         adc_done_at = ~0ull;
         ev_set(EV_ADC, ~0ull);
