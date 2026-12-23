@@ -32,7 +32,9 @@ static u32 pwm_period(Pwm *p) {
 
 static double pwm_k(Pwm *p, u64 t) {
   if (!pwm_on(p) || !pwm_free(p) || t <= p->t0) return p->k0;
-  return p->k0 + (double)(t - p->t0) / pwm_tick(p);
+  // On the cycle a tick starts on, the sum can come out a hair below it.
+  double k = p->k0 + (double)(t - p->t0) / pwm_tick(p), whole = __builtin_floor(k + 1e-6);
+  return k < whole ? whole : k;
 }
 
 static u32 pwm_ctr_of(Pwm *p, double k) {
@@ -175,7 +177,7 @@ static void pwm_event(u64 t) {
   pins_refresh();
   update_irqs();
   dma_kick();
-  pwm_schedule(t + 1);
+  pwm_schedule(t);
 }
 
 // Counting or gating by the B pin.
@@ -270,10 +272,12 @@ static void pwm_write(u32 r, u32 v) {
         pwm_put(p, v & 0xffff, t);
         break;
       case 0x0c:
+        pwm_rebase(p, t);  // a wrap it's past already brings in the old value, not this one
         p->cc = v;
         if (!pwm_on(p)) p->cc_live = v;
         break;
       case 0x10:
+        pwm_rebase(p, t);
         p->top = v & 0xffff;
         if (!pwm_on(p)) pwm_retop(p, t);
         break;
