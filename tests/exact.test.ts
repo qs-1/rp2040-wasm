@@ -313,3 +313,39 @@ it('PIO sees the pins one core moves while the other asks PIO what it saw', asyn
   chip.write(0x502000d8, 0x8000); // push
   expect(-chip.read(0x50200020) >>> 0).toBe(100);
 });
+
+it('PIO sees its own pins at every moment, whatever a core does to others meanwhile', async () => {
+  const chip = await RP2040.create({ rom, jit });
+  chip.loadUf2(uf2);
+  chip.halt(0);
+  chip.halt(1);
+  chip.write(0x4000c000, 0);
+  // State machine 0: a square wave of 64 cycles on GPIO2. Machine 1 counts its pulses, down from 0 in x.
+  [0xff01, 0xff00, 0x20a0, 0x2020, 0x0042].forEach((ins, i) => chip.write(0x50200048 + 4 * i, ins));
+  chip.write(0x502000cc, 1 << 12); // wrap 1 to 0
+  chip.write(0x502000dc, (1 << 26) | (2 << 5)); // SET: one pin from GPIO2
+  chip.write(0x502000d8, 0xe081); // set pindirs, 1
+  chip.write(0x502000e4, (4 << 12) | (2 << 7)); // wrap 4 to 2
+  chip.write(0x502000f4, 2 << 15); // IN_BASE
+  chip.write(0x502000f0, 2); // jmp 2
+  chip.write(0x40014014, 6); // GPIO2: PIO0
+  chip.write(0x4001401c, 5); // GPIO3: SIO
+  chip.write(0xd0000024, 8, 4, 0);
+  // Core 0 toggles GPIO3: str r1, [r0, #0x1c]; b .-2
+  [0x61c1, 0xe7fd].forEach((h, i) => chip.write(0x20001000 + 2 * i, h, 2));
+  chip.setReg(0, 0, 0xd0000000);
+  chip.setReg(0, 1, 8);
+  chip.setReg(0, 19, 1);
+  chip.setReg(0, 15, 0x20001000);
+  const edges: number[] = [];
+  chip.watch((1 << 2) | (1 << 3));
+  chip.onChange = (c) => edges.push(c.timeUs);
+  chip.write(0x50200000, 3);
+  chip.halt(0, false);
+  chip.runCycles(64_000);
+  chip.write(0x502000f0, 0xa0c1); // mov isr, x
+  chip.write(0x502000f0, 0x8000); // push
+  const count = -chip.read(0x50200024) >>> 0;
+  expect(Math.abs(count - 1000)).toBeLessThan(2);
+  expect(edges.every((t, i) => !i || t >= edges[i - 1])).toBe(true); // told in order
+});

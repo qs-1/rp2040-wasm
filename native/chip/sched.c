@@ -237,15 +237,20 @@ static u32 spi_moving(void);
 static u32 spi_whole_clocks(void);
 static u32 spi_stale;  // a word on demand moved on and the pins aren't worked out since (serial.c)
 
-static void inputs_refresh(void) {
-  spi_upto(access_cycles());
+static u32 inputs_now(void) {
   u32 own = ~ext_mask & PIN_MASK, flo = own & ~pin_oe;
   u32 lv_own = (pin_out & pin_oe & own) | (flo & pad_pu & ~pad_pd) | (flo & pad_pu & pad_pd & pin_in);
   u32 lv = ((in_ext & ext_mask) | lv_own) & pad_ie;
   lv = ((lv ^ ov_in_inv) & ~ov_in_lo) | ov_in_hi;
-  lv &= PIN_MASK;
-  if (lv == pin_in) return;
+  return lv & PIN_MASK;
+}
+
+static void inputs_refresh(void) {
+  spi_upto(access_cycles());
+  if (inputs_now() == pin_in) return;
   pio_before_input();
+  u32 lv = inputs_now();  // PIO may just have moved pins of its own
+  if (lv == pin_in) return;
   u32 was = pin_in;
   pin_in = lv;
   // GPIO interrupts latch edges.
@@ -390,10 +395,7 @@ static void pins_refresh_pio(int n) {
   pins_put((pin_out & ~m) | (pins_out(out) & m), (pin_oe & ~m) | (pins_oe(oe) & m));
 }
 
-static void pins_refresh(void) {
-  // SPI words under way have seen the pins as they were till now.
-  spi_upto(access_cycles());
-  spi_stale = 0;
+static void pins_work(u32 *pout, u32 *poe) {
   u32 fo[10] = {0}, fe[10] = {0};
   fo[F_SIO] = gpio_out;
   fe[F_SIO] = gpio_oe;
@@ -408,7 +410,22 @@ static void pins_refresh(void) {
     out |= fo[f] & sel_mask[f];
     oe |= fe[f] & sel_mask[f];
   }
-  pins_put(pins_out(out), pins_oe(oe));
+  *pout = pins_out(out);
+  *poe = pins_oe(oe);
+}
+
+static void pins_refresh(void) {
+  // SPI words under way have seen the pins as they were till now.
+  spi_upto(access_cycles());
+  spi_stale = 0;
+  u32 out, oe;
+  pins_work(&out, &oe);
+  if ((out ^ pin_out) | (oe ^ pin_oe)) {
+    // PIO saw them so too, and what it did till now came before this.
+    pio_before_input();
+    pins_work(&out, &oe);
+  }
+  pins_put(out, oe);
 }
 
 static u32 io_intr(int r) {
