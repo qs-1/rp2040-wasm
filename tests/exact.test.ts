@@ -280,3 +280,36 @@ send(uctypes.addressof(rows), 2000)`;
     expect(sent.findIndex((w, i) => w !== i % (160 * 8))).toBe(-1);
   }
 }, 60_000);
+
+it('PIO sees the pins one core moves while the other asks PIO what it saw', async () => {
+  const chip = await RP2040.create({ rom, jit });
+  const write = (at: number, code: number[]) => code.forEach((h, i) => chip.write(at + 2 * i, h, 2));
+  chip.loadUf2(uf2);
+  chip.halt(0);
+  chip.halt(1);
+  chip.write(0x4000c000, 0); // everything out of reset
+  // PIO0 counts pulses on GPIO2, down from 0 in x: wait 1; wait 0; jmp x--, 0; the mov and push are forced later.
+  [0x20a0, 0x2020, 0x0040].forEach((ins, i) => chip.write(0x50200048 + 4 * i, ins));
+  chip.write(0x502000cc, 2 << 12); // wrap 2 to 0
+  chip.write(0x502000dc, 2 << 15); // IN_BASE
+  chip.write(0x40014014, 5); // GPIO2: SIO
+  chip.write(0xd0000024, 4, 4, 0); // and an output
+  chip.write(0x50200000, 1);
+  // Core 0 polls PIO's FIFO levels: ldr r1, [r0, #12]; b .-2
+  write(0x20001000, [0x68c1, 0xe7fd]);
+  // Core 1 makes 100 pulses, 900 cycles each way: str r1, [r0, #0x1c] (GPIO_OUT_XOR); movs r2, #225; lsls r2, #1; subs r2, #1; bne; subs r3, #1; bne; b .
+  write(0x20002000, [0x61c1, 0x22e1, 0x0052, 0x3a01, 0xd1fd, 0x3b01, 0xd1f8, 0xe7fe]);
+  chip.setReg(0, 0, 0x50200000);
+  chip.setReg(1, 0, 0xd0000000);
+  chip.setReg(1, 1, 4);
+  chip.setReg(1, 3, 200);
+  for (const core of [0, 1] as const) {
+    chip.setReg(core, 19, 1);
+    chip.setReg(core, 15, 0x20001000 + 0x1000 * core);
+    chip.halt(core, false);
+  }
+  chip.runCycles(400_000);
+  chip.write(0x502000d8, 0xa0c1); // mov isr, x
+  chip.write(0x502000d8, 0x8000); // push
+  expect(-chip.read(0x50200020) >>> 0).toBe(100);
+});

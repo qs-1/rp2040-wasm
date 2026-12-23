@@ -193,7 +193,8 @@ static void uart_tap(int i, u32 byte) {
 
 // Cores take turns of at most this many cycles, so the two stay close in time.
 #define QUANTUM 2048
-// With PIO driving pins the circuit watches, it's caught up this often.
+// This often with PIO driving pins the circuit watches; or reading pins while both cores run, since one that asks PIO
+// for its results takes it to its own time, past what the other has yet to do to the pins.
 #define QUANTUM_PIO 128
 
 static u32 pio_watched(void) {
@@ -231,7 +232,8 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
       if (c->state == SLEEP_WFI || c->state == SLEEP_WFE) wake_check(c);
       if (c->state == RUN && c->cycles < awake) awake = slowed && c->cycles > now ? c->cycles : now;
     }
-    if (pio_watched()) awake = now + QUANTUM_PIO;
+    u32 both = cores[0].state == RUN && cores[1].state == RUN;
+    if (pio_watched() || (both && pio_reads())) awake = now + QUANTUM_PIO;
     else if (awake != ~0ull) awake += QUANTUM;
     if (awake < end) end = awake;
     if (ev_first < end) end = ev_first;
