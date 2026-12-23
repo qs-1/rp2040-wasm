@@ -433,6 +433,69 @@ describe('DMA', () => {
   });
 });
 
+describe('DMA: triggers, aborts and the sniffer', () => {
+  const [READ, WRITE, COUNT, CTRL] = [0x50000000, 0x50000004, 0x50000008, 0x5000000c];
+  const WORDS = 1 | (2 << 2);
+  const ALWAYS = 0x3f << 15;
+
+  it('a trigger does nothing to a channel that is running (2.5.2.1)', () => {
+    const c = chip();
+    c.wr(0x50000420, (1 << 16) | 1000); // TIMER0: one transfer each 1000 cycles
+    c.wr(READ, 0x20001000);
+    c.wr(WRITE, 0x20002000);
+    c.wr(COUNT, 100);
+    c.wr(CTRL, WORDS | (0x3b << 15));
+    c.run(10_500);
+    const left = c.rd(COUNT);
+    expect(left).toBeLessThan(91);
+    c.wr(0x50000430, 1); // MULTI_CHAN_TRIGGER
+    c.wr(CTRL, WORDS | (0x3b << 15));
+    expect(c.rd(COUNT)).toBe(left);
+  });
+
+  it('an abort stops a channel and clears its transfer count (2.5.5.3)', () => {
+    const c = chip();
+    c.wr(WRITE, 0x20002000);
+    c.wr(COUNT, 100);
+    c.wr(CTRL, WORDS | (0 << 15) | (4 << 15)); // waits for PIO0's RX FIFO
+    c.wr(0x50000444, 1);
+    expect(c.rd(COUNT)).toBe(0);
+    expect(c.rd(CTRL) & (1 << 24)).toBe(0);
+  });
+
+  it('channels with nothing to move that trigger each other in a ring finish over and over, and take time over it', () => {
+    const c = chip();
+    c.wr(0x5000004c, WORDS | (0 << 11) | ALWAYS); // channel 1: TRANS_COUNT 0, chained to 0
+    c.wr(CTRL, WORDS | (1 << 11) | ALWAYS);
+    c.run(100);
+    expect(c.rd(0x50000400) & 3).toBe(3); // INTR
+  });
+
+  it('the sniffer against known sums: the CRCs of "123456789", a sum, and whether the ones are odd', () => {
+    const text = [...'123456789'].map((ch) => ch.charCodeAt(0));
+    const sniff = (calc: number, seed: number, out = 0, bytes = text) => {
+      const c = chip();
+      bytes.forEach((b, i) => c.wr(0x20001000 + (i & ~3), c.rd(0x20001000 + (i & ~3)) | (b << (8 * (i & 3)))));
+      c.wr(0x50000434, 1 | (calc << 5) | (out << 10));
+      c.wr(0x50000438, seed);
+      c.wr(READ, 0x20001000);
+      c.wr(WRITE, 0x20002000);
+      c.wr(COUNT, bytes.length);
+      c.wr(CTRL, 1 | (1 << 4) | ALWAYS | (1 << 23)); // bytes, SNIFF_EN
+      c.run(100);
+      return c.rd(0x50000438);
+    };
+    // (Results as in the usual catalogue of CRCs: CRC-32/BZIP2, CRC-32/ISO-HDLC, CRC-16/IBM-3740, CRC-16/KERMIT.)
+    expect(sniff(0, 0xffffffff, 2)).toBe(0xfc891918); // OUT_INV
+    expect(sniff(1, 0xffffffff, 2)).toBe(0xcbf43926);
+    expect(sniff(2, 0xffff)).toBe(0x29b1);
+    expect(sniff(3, 0)).toBe(0x2189);
+    expect(sniff(15, 1)).toBe(text.reduce((a, b) => a + b, 1));
+    expect(sniff(14, 0, 0, [0b111, 0b1])).toBe(0);
+    expect(sniff(14, 0, 0, [0b111, 0b11])).toBe(1);
+  });
+});
+
 describe('clocks', () => {
   it('CLK_SYS_DIV with an integer part of 0 divides by 2^16', () => {
     const c = chip();

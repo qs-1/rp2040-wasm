@@ -145,7 +145,7 @@ static void sniff(u32 v, u32 size) {
   }
   u32 calc = (sniff_ctrl >> 5) & 15;
   if (calc <= 3) sniff_data = crc_step(sniff_data, v, bytes, calc);
-  else if (calc == 0xe) sniff_data ^= v;
+  else if (calc == 0xe) sniff_data = (sniff_data ^ (u32)__builtin_popcount(v)) & 1;  // 1 for an odd number of ones
   else if (calc == 0xf) sniff_data += v;
 }
 
@@ -167,7 +167,7 @@ static int dma_pick(void) {
   for (; m; m &= m - 1) {
     int i = (int)((rr + (u32)__builtin_ctz(m)) % DMA_CH);
     u32 ctrl = dch[i].ctrl, high = ctrl & 2;
-    if (!(ctrl & 1) || (!high && low >= 0) || !dma_dreq((ctrl >> 15) & 0x3f)) continue;
+    if (!(ctrl & 1) || (!high && low >= 0) || (dch[i].count && !dma_dreq((ctrl >> 15) & 0x3f))) continue;
     if (high) return i;
     low = i;
   }
@@ -179,11 +179,13 @@ static void dma_catchup(u64 t);
 static void dma_trigger(int i) {
   Dch *c = &dch[i];
   if (!(c->ctrl & 1)) return;
+  if (!dma_active) dma_catchup(access_cycles());
+  // It doesn't matter to a channel that's already running, wherever the trigger comes from (2.5.2.1).
+  if ((dma_on >> i) & 1) return;
   if (!dma_active) {
     // Triggered from outside (a core): what was already running catches up to now, and this channel's
     // transfers start after the write that triggered it, not in the stretch DMA is allowed to lag behind.
     u64 t = access_cycles();
-    dma_catchup(t);
     if (dma_t <= t) dma_t = t + 1;
   }
   c->count = c->reload;
@@ -193,10 +195,6 @@ static void dma_trigger(int i) {
   spi_upto(access_cycles());
   if (serving() && (c->write == 0x4003c008u || c->write == 0x40040008u)) spi_user[c->write == 0x40040008u] = serving();
   spi_settle();
-  if (!c->count) {
-    dma_finish(i);
-    return;
-  }
   u32 treq = (c->ctrl >> 15) & 0x3f;
   if (treq >= 0x3b && treq <= 0x3e && dma_timer_due[treq - 0x3b] < (double)dma_t) dma_timer_due[treq - 0x3b] = (double)dma_t;
 }
@@ -223,6 +221,12 @@ static void dma_feed(int i) {
 
 static void dma_move(int i) {
   Dch *c = &dch[i];
+  // Nothing to move: it's done, in the cycle it would have taken (so channels chained in a ring can't go round it
+  // without time passing).
+  if (!c->count) {
+    dma_finish(i);
+    return;
+  }
   u32 ctrl = c->ctrl, size = (ctrl >> 2) & 3;
   if (size == 3) size = 2;
   u32 step = 1u << size, treq = (ctrl >> 15) & 0x3f;
@@ -297,7 +301,7 @@ static void dma_catchup(u64 t) {
     Dch *c = &dch[i];
     if (!(c->ctrl & 1)) continue;
     u32 treq = (c->ctrl >> 15) & 0x3f;
-    if (dma_dreq(treq) && t + DMA_BATCH < next) next = t + DMA_BATCH;
+    if ((!c->count || dma_dreq(treq)) && t + DMA_BATCH < next) next = t + DMA_BATCH;
   }
   u64 due = dma_due();
   if (due < next) next = due > t ? due : t + 1;
@@ -429,6 +433,8 @@ static void dma_write(u32 r, u32 v) {
       case 0x438: sniff_data = v; break;
       case 0x444:
         dma_on &= ~v;
+        for (int i = 0; i < DMA_CH; i++)
+          if ((v >> i) & 1) dch[i].count = 0;
         break;
     }
   }
