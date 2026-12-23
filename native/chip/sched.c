@@ -339,6 +339,8 @@ static void taps_edge(u32 diff) {
     if (!c || was || (k->mode == TAP_SERIAL && (whole >> k->clk) & 1)) continue;
     u32 d = pin_level(k->dat);
     if (k->mode == TAP_SERIAL) {
+      // Data that changes together with the clock comes too late for this edge: the part reads what was there.
+      d ^= (diff >> k->dat) & 1;
       if (k->sel < NPINS && pin_level(k->sel)) continue;
       k->acc = k->acc << 1 | d;
       if (++k->n == 8) {

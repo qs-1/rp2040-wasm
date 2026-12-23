@@ -391,11 +391,21 @@ static u32 spi_miso(int i) {
 
 static u32 pio_reads(void);
 
-// Whether anything follows the port's pins bit by bit: the circuit, a GPIO interrupt or a PIO program that reads
-// them. If nothing does, words go whole.
+static int spi_tap(int i);
+
+// Whether a tap reads the port's clock but can't be handed its words: it takes bytes on the rising clock, which is
+// what modes 0 and 3 send. In the others, or with its data on another pin, it has to go by the edges.
+static u32 spi_tapped(int i) {
+  Spi *s = &spi[i];
+  if (!(spi_role[i][2] & sel_mask[F_SPI] & (tap_serial | tap_i2s))) return 0;
+  return spi_tap(i) < 0 || ((s->cr0 >> 6) & 1) != ((s->cr0 >> 7) & 1) || (s->cr0 & 7) != 7;
+}
+
+// Whether anything follows the port's pins bit by bit: the circuit, a GPIO interrupt, a PIO program that reads them or
+// such a tap. If nothing does, words go whole.
 static u32 spi_watched(int i) {
   u32 pins = (spi_role[i][1] | spi_role[i][2] | spi_role[i][3]) & sel_mask[F_SPI];
-  return pins & (seen_mask | io_irq_pins | pio_reads());
+  return (pins & (seen_mask | io_irq_pins | pio_reads())) || spi_tapped(i);
 }
 
 // Words on demand. While a port's words go whole, and neither an interrupt nor DMA waits on it, nothing happens at

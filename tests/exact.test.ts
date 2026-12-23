@@ -207,6 +207,38 @@ print('-end-')
   expect(wrong.slice(0, 5)).toEqual([]);
 });
 
+it('a part that reads on the rising clock gets what was on the wire just before it, in every SPI mode', async () => {
+  const chip = await RP2040.create({ rom, jit });
+  chip.loadUf2(uf2);
+  chip.usb(true);
+  const got: number[] = [];
+  (chip as any).drain = () => {
+    const x = chip.exports as any;
+    const w = new Uint32Array(x.memory.buffer, x.rp_recs(), x.rp_rec_n() * 8);
+    for (let i = 0; i < w.length; i += 8) if (w[i + 5] === 1) got.push(w[i + 7] & 0xff);
+    x.rp_rec_clear();
+  };
+  chip.run(1_000_000);
+  const sent = [0xa5, 0x01, 0x80, 0x7e, 0xc3, 0xff, 0x00, 0x5b];
+  const send = (polarity: number, phase: number): number[] => {
+    chip.serialWrite(
+      `from machine import Pin, SPI; s = SPI(0, baudrate=1_000_000, polarity=${polarity}, phase=${phase}, sck=Pin(18), mosi=Pin(19), miso=Pin(16))\r`,
+    );
+    chip.run(50_000);
+    // The clock went to its resting level, which can be an edge of its own: the part starts from here, as its select would have it.
+    chip.tap(0, { mode: 'serial', clock: 18, data: 19, select: 31 });
+    got.length = 0;
+    chip.serialWrite(`s.write(bytes([${sent}]))\r`);
+    chip.run(50_000);
+    return got.slice();
+  };
+  expect(send(0, 0), 'mode 0').toEqual(sent);
+  expect(send(1, 1), 'mode 3').toEqual(sent);
+  expect(send(1, 0), 'mode 2').toEqual(sent);
+  // In mode 1 the data changes as the clock rises, so each bit is read one late.
+  expect(send(0, 1).slice(1), 'mode 1').toEqual(sent.slice(1).map((v, i) => ((sent[i] & 1) << 7) | (v >> 1)));
+});
+
 it('slower cores leave the clock, the timers and the peripherals as they are', async () => {
   // A PWM pin, a timer's interrupts and a UART, with the program counting as fast as it can meanwhile.
   const code = `
