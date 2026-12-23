@@ -124,7 +124,7 @@ static void ssi_cs_changed(void) {
 static void ssi_reset(void) {
   memset(ssi_regs, 0, sizeof ssi_regs);
   SSI_REG(0x00) = 0x70000;  // 8-bit frames... DFS_32 = 7
-  SSI_REG(0x14) = 0;
+  SSI_REG(0xf4) = 0x3000000;
   ssi_rx_h = ssi_rx_n = 0;
   ssi_busy_until = 0;
   ssi_left = 0;

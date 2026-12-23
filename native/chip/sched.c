@@ -641,6 +641,12 @@ static void clocks_write(u32 r, u32 v) {
 static void clocks_reset(void) {
   clk_resussed = clk_resus_intr = 0;
   memset(&apb[0x08000 >> 2], 0, 0x100);
+  for (u32 r = 0x04; r <= 0x28; r += 12) apb[(0x08000 + r) >> 2] = 0x100;  // CLK_GPOUT0_DIV to 3
+  apb[(0x08000 + 0x88) >> 2] = 0x1ffffff;                                 // FC0_MAX_KHZ, DELAY and INTERVAL
+  apb[(0x08000 + 0x8c) >> 2] = 1;
+  apb[(0x08000 + 0x90) >> 2] = 8;
+  apb[(0x08000 + 0xa0) >> 2] = apb[(0x08000 + 0xa8) >> 2] = 0xffffffff;  // WAKE_EN and SLEEP_EN
+  apb[(0x08000 + 0xa4) >> 2] = apb[(0x08000 + 0xac) >> 2] = 0x7fff;
   apb[(0x08000 + 0x34) >> 2] = 0x100;
   apb[(0x08000 + 0x40) >> 2] = 0x100;
   apb[(0x08000 + 0x58) >> 2] = 0x100;
@@ -666,6 +672,8 @@ static void resets_write(u32 v) {
   u32 was = resets_reset;
   resets_reset = v & 0x01ffffff;
   for (u32 m = resets_reset & ~was; m; m &= m - 1) peri_reset(__builtin_ctz(m));
+  // The timer counts from when it's let go.
+  if (was & ~resets_reset & (1u << 21)) peri_reset(21);
 }
 
 static u32 rng_state = 0x1234567u;
@@ -762,6 +770,9 @@ static u32 periph_read_raw(u32 a) {
       if (r == 0x1c) return peeking ? 0 : rosc_bit();
       if (r == 0x20) return 0;
       break;
+    case 0x30000:
+      if (r == 4) return 1;  // BUS_PRIORITY_ACK
+      break;
     case 0x64000:
       if (r == 0) return apb[off >> 2] | (1u << 12);  // ROK
       break;
@@ -833,6 +844,12 @@ static void periph_write_raw(u32 a, u32 v) {
     case 0x54000: timer_write(r, v); return;
     case 0x58000: wdog_write(r, v); return;
     case 0x5c000: rtc_write(r, v); return;
+    case 0x30000:
+      if (r >= 8 && !(r & 4)) v = 0;  // writing to a performance counter clears it; nothing is counted
+      break;
+    case 0x64000:
+      if (r == 8) v = (apb[off >> 2] & ~(v & (1u << 24))) & 0x01110100;
+      break;
   }
   apb[(blk | r) >> 2] = v;
 }

@@ -640,3 +640,163 @@ describe('RTC', () => {
     expect(after(2100, 1)).toEqual([2100, 3, 1]);
   });
 });
+
+describe("SIO: the interpolators, against what the datasheet's examples print (2.3.1.6 to 2.3.1.10)", () => {
+  const [ACCUM0, ACCUM1, BASE0, BASE1, BASE2, POP0, , , PEEK0, PEEK1, PEEK2, CTRL0, CTRL1, ADD0, ADD1, BASE01] = Array.from(
+    { length: 16 },
+    (_, i) => 0xd0000080 + 4 * i,
+  );
+  const INTERP1 = 0x40;
+  const SIGNED = 1 << 15;
+  const CROSS_INPUT = 1 << 16;
+  const CROSS_RESULT = 1 << 17;
+  const BLEND = 1 << 21;
+  const CLAMP = 1 << 22;
+  const lane = (shift = 0, lsb = 0, msb = 31) => shift | (lsb << 5) | (msb << 10);
+
+  it('blends: 500 to 1000, then -1000 to 1000 signed and unsigned', () => {
+    const c = chip();
+    c.wr(CTRL0, lane() | BLEND);
+    c.wr(CTRL1, lane());
+    const blend = (from: number, to: number) => {
+      c.wr(BASE0, from);
+      c.wr(BASE1, to);
+      return Array.from({ length: 7 }, (_, i) => {
+        c.wr(ACCUM1, Math.trunc((255 * i) / 6));
+        return c.rd(PEEK1);
+      });
+    };
+    expect(blend(500, 1000)).toEqual([500, 582, 666, 748, 832, 914, 998]);
+    expect(blend(-1000, 1000)).toEqual([0xfffffc18, 0xd5fffd60, 0xaafffeb0, 0x80fffff8, 0x56000148, 0x2c000290, 0x010003e0]);
+    c.wr(CTRL1, lane() | SIGNED);
+    expect(blend(-1000, 1000).map((v) => v | 0)).toEqual([-1000, -672, -336, -8, 328, 656, 992]);
+  });
+
+  it("blending, BASE_1AND0 takes the sign of both halves from lane 1's SIGNED", () => {
+    const c = chip();
+    c.wr(CTRL0, lane() | BLEND);
+    c.wr(CTRL1, lane());
+    c.wr(ACCUM1, 128);
+    c.wr(BASE01, 0x30005000);
+    expect(c.rd(PEEK1)).toBe(0x4000);
+    c.wr(BASE01, 0xe000f000);
+    expect(c.rd(PEEK1)).toBe(0xe800);
+    c.wr(CTRL1, lane() | SIGNED);
+    c.wr(BASE01, 0xe000f000);
+    expect(c.rd(PEEK1)).toBe(0xffffe800);
+  });
+
+  it('clamps (interpolator 1)', () => {
+    const c = chip();
+    c.wr(CTRL0 + INTERP1, lane(2, 0, 29) | CLAMP | SIGNED);
+    c.wr(BASE0 + INTERP1, 0);
+    c.wr(BASE1 + INTERP1, 255);
+    const out = [];
+    for (let i = -1024; i <= 1024; i += 256) {
+      c.wr(ACCUM0 + INTERP1, i);
+      out.push(c.rd(PEEK0 + INTERP1));
+    }
+    expect(out).toEqual([0, 0, 0, 0, 0, 64, 128, 192, 255]);
+  });
+
+  it('interpolates along a list, as the audio example does', () => {
+    const c = chip();
+    const samples = [0, 10, -20, -1000, 500];
+    c.wr(CTRL0, lane(11, 1, 20) | BLEND);
+    c.wr(CTRL1, lane(4) | SIGNED | CROSS_INPUT);
+    c.wr(ACCUM0, 0);
+    c.wr(BASE2, 0x20001000);
+    const out = [];
+    for (let i = 0; i < 16; i++) {
+      const at = (c.rd(PEEK2) - 0x20001000) / 2;
+      c.wr(BASE0, samples[at]);
+      c.wr(BASE1, samples[at + 1]);
+      out.push(c.rd(PEEK1) | 0);
+      c.wr(ADD0, 1024);
+    }
+    expect(out).toEqual([0, 2, 5, 7, 10, 2, -5, -13, -20, -265, -510, -755, -1000, -625, -250, 125]);
+  });
+
+  it('FORCE_MSB is on what a core reads, not in what a POP leaves in the accumulators', () => {
+    const c = chip();
+    c.wr(CTRL0, lane() | (2 << 19));
+    c.wr(CTRL1, lane() | CROSS_RESULT);
+    c.wr(ACCUM0, 0x100);
+    c.wr(BASE0, 4);
+    expect(c.rd(POP0)).toBe(0x20000104);
+    expect([c.rd(ACCUM0), c.rd(ACCUM1)]).toEqual([0x104, 0x104]);
+  });
+
+  it('OVERF says when the mask took ones off the top', () => {
+    const c = chip();
+    c.wr(CTRL0, lane(4, 0, 7));
+    c.wr(CTRL1, lane(0, 0, 15));
+    c.wr(ACCUM0, 0xff0);
+    c.wr(ACCUM1, 0xffff);
+    expect(c.rd(CTRL0) >>> 23).toBe(0);
+    c.wr(ACCUM0, 0x1ff0);
+    expect(c.rd(CTRL0) >>> 23).toBe(0b101);
+    c.wr(ADD1, 1);
+    expect(c.rd(CTRL0) >>> 23).toBe(0b111);
+  });
+});
+
+describe('SIO, the memory map and the odds and ends', () => {
+  it("the divider is ready before it's first used (code that saves its state waits for that)", () => {
+    expect(chip().rd(0xd0000078)).toBe(1);
+  });
+
+  it('from 0x21000000 the first four RAM banks come one after the other (2.6.2)', () => {
+    const c = chip();
+    for (let i = 0; i < 8; i++) c.wr(0x20000000 + 4 * i, 0x100 + i);
+    expect(c.rd(0x21000000)).toBe(0x100);
+    expect(c.rd(0x21000004)).toBe(0x104);
+    expect(c.rd(0x21010000)).toBe(0x101);
+    expect(c.rd(0x21030004)).toBe(0x107);
+    c.wr(0x2103fffc, 0x55);
+    expect(c.rd(0x2003fffc)).toBe(0x55);
+  });
+
+  it('the timer stops while PAUSE is set, and goes on from there', () => {
+    const c = chip();
+    const [RAWL, PAUSE] = [0x40054028, 0x40054030];
+    c.run(100_000);
+    c.wr(PAUSE, 1);
+    const at = c.rd(RAWL);
+    c.run(100_000);
+    expect(c.rd(RAWL)).toBe(at);
+    c.wr(PAUSE, 0);
+    c.run(c.clkSys() / 1e4);
+    expect(c.rd(RAWL) - at).toBeGreaterThanOrEqual(99);
+    expect(c.rd(RAWL) - at).toBeLessThanOrEqual(101);
+  });
+
+  it("the timer counts from when it's let out of reset", () => {
+    const c = chip();
+    c.run(1e6);
+    expect(c.rd(0x40054028)).toBeGreaterThan(1000);
+    c.wr(0x4000e000, 1 << 21);
+    c.wr(0x4000f000, 1 << 21);
+    expect(c.rd(0x40054028)).toBe(0);
+  });
+
+  it('registers a program may wait on or change a few bits of start as the datasheet has them', () => {
+    const c = chip();
+    const want: [name: string, at: number, reset: number][] = [
+      ['BUS_PRIORITY_ACK, once a priority is set', 0x40030004, 1],
+      ['CHIP_RESET: a power-on', 0x40064008, 0x100],
+      ['VREG, with ROK', 0x40064000, 0x10b1],
+      ['BOD', 0x40064004, 0x91],
+      ['CLK_GPOUT0_DIV', 0x40008004, 0x100],
+      ['WAKE_EN0', 0x400080a0, 0xffffffff],
+      ['SLEEP_EN1', 0x400080ac, 0x7fff],
+      ['PADS_QSPI SD0', 0x40020008, 0x52],
+      ['GPIO_QSPI_SS_CTRL', 0x4001800c, 0x1f],
+      ['WATCHDOG CTRL', 0x40058000, 0x7000000],
+      ['TIMER DBGPAUSE', 0x4005402c, 7],
+      ['SSPRIS: the FIFO has room', 0x4003c018, 8],
+      ['CCR', 0xe000ed14, 0x208],
+    ];
+    for (const [name, at, reset] of want) expect([name, c.rd(at)]).toEqual([name, reset]);
+  });
+});

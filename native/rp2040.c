@@ -226,6 +226,15 @@ static void bad(u32 a) {
   bad_pc = cur ? cur->pc : 0;
 }
 
+// Where in `sram` address `a` is, or ~0. From 0x21000000 the first four banks are one after the other, where from
+// 0x20000000 they take turns, a word each (2.6.2).
+INLINE u32 sram_at(u32 a) {
+  u32 off = a & 0xffffff;
+  if (a >> 24 == 0x20) return off < SRAM_SIZE ? off : ~0u;
+  if (a >> 24 == 0x21 && off < 0x40000) return (off & 0xfffc) << 2 | (off >> 16) << 2 | (off & 3);
+  return ~0u;
+}
+
 static void idle_seen(Core *c, u32 a, u32 v);
 // (Nothing waits on the interpolators: what they give is the core's own doing.)
 INLINE void idle_look(Core *c, u32 a, u32 v) { if ((a ^ 0xd0000080u) >= 0x80u) idle_seen(c, a, v); }
@@ -248,8 +257,8 @@ static NOINLINE u32 slow_read32(u32 a) {
       break;
     }
     case 0x2: {
-      u32 off = a & 0x00ffffff;
-      if (((a >> 24) & 0xf) <= 1 && off < SRAM_SIZE) return ld32(sram + off);
+      u32 off = sram_at(a);
+      if (off != ~0u) return ld32(sram + off);
       break;
     }
     case 0x4:
@@ -289,8 +298,8 @@ static NOINLINE void slow_write32(u32 a, u32 v) {
       break;
     }
     case 0x2: {
-      u32 off = a & 0x00ffffff;
-      if (((a >> 24) & 0xf) <= 1 && off < SRAM_SIZE) {
+      u32 off = sram_at(a);
+      if (off != ~0u) {
         st32(sram + off, v);
         inval_sram(off);
         return;
@@ -326,8 +335,8 @@ static NOINLINE void slow_write16(u32 a, u32 v) {
   if (cur) cur->stores++;
   u32 t = a >> 28;
   if (t == 2) {
-    u32 off = a & 0x00ffffff;
-    if (((a >> 24) & 0xf) <= 1 && off < SRAM_SIZE) {
+    u32 off = sram_at(a);
+    if (off != ~0u) {
       st16(sram + off, (u16)v);
       inval_sram(off);
       return;
@@ -359,8 +368,8 @@ static NOINLINE void slow_write8(u32 a, u32 v) {
   if (cur) cur->stores++;
   u32 t = a >> 28;
   if (t == 2) {
-    u32 off = a & 0x00ffffff;
-    if (((a >> 24) & 0xf) <= 1 && off < SRAM_SIZE) {
+    u32 off = sram_at(a);
+    if (off != ~0u) {
       sram[off] = (u8)v;
       inval_sram(off & ~1u);
       return;
@@ -445,6 +454,7 @@ INLINE void wr8(u32 a, u32 v) {
 static void fifo_push(int from, u32 v) {
   if (fifo_count[from] >= 8) {
     fifo_err[from] |= 4;  // WOF, seen by the writer
+    update_irqs();
     return;
   }
   fifo[from][(fifo_head[from] + fifo_count[from]) & 7] = v;
@@ -452,53 +462,45 @@ static void fifo_push(int from, u32 v) {
   update_irqs();
 }
 
-static u32 interp_lane(Interp *ip, int lane, u32 *full_part, int is_interp1) {
-  (void)is_interp1;
+// What a lane's shift and mask make of an accumulator, and whether the mask took any ones off its top (OVERF).
+static u32 interp_lane(Interp *ip, int lane, u32 *over) {
   u32 ctrl = ip->ctrl[lane];
-  u32 in = ((ctrl >> 16) & 1) ? ip->accum[lane ^ 1] : ip->accum[lane];
-  u32 shift = ctrl & 31, lsb = (ctrl >> 5) & 31, msb = (ctrl >> 10) & 31;
-  u32 shifted = in >> shift;
-  u32 mask = (msb == 31 ? 0xffffffffu : ((1u << (msb + 1)) - 1)) & ~((1u << lsb) - 1);
-  u32 v = shifted & mask;
-  if (((ctrl >> 15) & 1) && msb < 31 && ((v >> msb) & 1)) v |= ~((1u << (msb + 1)) - 1);
-  *full_part = v;
+  u32 shifted = ip->accum[lane ^ ((ctrl >> 16) & 1)] >> (ctrl & 31);
+  u32 lsb = (ctrl >> 5) & 31, msb = (ctrl >> 10) & 31;
+  u32 above = msb == 31 ? 0 : ~0u << (msb + 1);
+  u32 v = shifted & ~above & (~0u << lsb);
+  *over = (shifted & above) != 0;
+  if (((ctrl >> 15) & 1) && ((v >> msb) & 1)) v |= above;
   return v;
 }
 
 static void interp_results(Interp *ip, int is_interp1, u32 res[3], u32 sm[2]) {
-  u32 v0, v1;
-  interp_lane(ip, 0, &v0, is_interp1);
-  interp_lane(ip, 1, &v1, is_interp1);
-  sm[0] = v0;
-  sm[1] = v1;
+  u32 over;
+  u32 v0 = sm[0] = interp_lane(ip, 0, &over), v1 = sm[1] = interp_lane(ip, 1, &over);
   u32 c0 = ip->ctrl[0], c1 = ip->ctrl[1];
-  u32 in0 = ((c0 >> 16) & 1) ? ip->accum[1] : ip->accum[0];
-  u32 in1 = ((c1 >> 16) & 1) ? ip->accum[0] : ip->accum[1];
   int blend = !is_interp1 && ((c0 >> 21) & 1);
   int clamp = is_interp1 && ((c0 >> 22) & 1);
-  u32 r0, r1, full;
-  u32 f0 = ((c0 >> 19) & 3) << 28, f1 = ((c1 >> 19) & 3) << 28;
   if (blend) {
     u32 alpha = v1 & 0xff;
     i64 diff = ((c1 >> 15) & 1) ? (i64)(i32)ip->base[1] - (i64)(i32)ip->base[0] : (i64)ip->base[1] - (i64)ip->base[0];
-    r1 = (u32)((i64)ip->base[0] + ((diff * (i64)alpha) >> 8)) | f1;
-    r0 = alpha;
-    full = ip->base[2] + v0;
-  } else {
-    r0 = ip->base[0] + (((c0 >> 18) & 1) ? in0 : v0);
-    r1 = (ip->base[1] + (((c1 >> 18) & 1) ? in1 : v1)) | f1;
-    full = ip->base[2] + v0 + v1;
-    if (clamp) {
-      if ((c0 >> 15) & 1)
-        r0 = (i32)v0 < (i32)ip->base[0] ? ip->base[0] : (i32)v0 > (i32)ip->base[1] ? ip->base[1] : v0;
-      else
-        r0 = v0 < ip->base[0] ? ip->base[0] : v0 > ip->base[1] ? ip->base[1] : v0;
-    }
-    r0 |= f0;
+    res[0] = alpha;
+    res[1] = (u32)((i64)ip->base[0] + ((diff * (i64)alpha) >> 8));
+    res[2] = ip->base[2] + v0;
+    return;
   }
-  res[0] = r0;
-  res[1] = r1;
-  res[2] = full;
+  res[0] = ip->base[0] + ((c0 >> 18) & 1 ? ip->accum[(c0 >> 16) & 1] : v0);
+  res[1] = ip->base[1] + ((c1 >> 18) & 1 ? ip->accum[1 ^ ((c1 >> 16) & 1)] : v1);
+  res[2] = ip->base[2] + v0 + v1;
+  if (clamp) {
+    if ((c0 >> 15) & 1)
+      res[0] = (i32)v0 < (i32)ip->base[0] ? ip->base[0] : (i32)v0 > (i32)ip->base[1] ? ip->base[1] : v0;
+    else
+      res[0] = v0 < ip->base[0] ? ip->base[0] : v0 > ip->base[1] ? ip->base[1] : v0;
+  }
+}
+// A result as a core reads it: FORCE_MSB is on the bus only, not in what a POP writes back.
+static u32 interp_bus(Interp *ip, const u32 res[3], int i) {
+  return i < 2 ? res[i] | ((ip->ctrl[i] >> 19) & 3) << 28 : res[2];
 }
 
 static u32 interp_read(Interp *ip, int is1, u32 off) {
@@ -516,12 +518,17 @@ static u32 interp_read(Interp *ip, int is1, u32 off) {
       ip->accum[0] = a0;
       ip->accum[1] = a1;
       took();
-      return res[(off - 0x14) >> 2];
+      return interp_bus(ip, res, (off - 0x14) >> 2);
     }
     case 0x20: case 0x24: case 0x28:
       interp_results(ip, is1, res, sm);
-      return res[(off - 0x20) >> 2];
-    case 0x2c: return ip->ctrl[0];
+      return interp_bus(ip, res, (off - 0x20) >> 2);
+    case 0x2c: {
+      u32 o0, o1;
+      interp_lane(ip, 0, &o0);
+      interp_lane(ip, 1, &o1);
+      return ip->ctrl[0] | o0 << 23 | o1 << 24 | (o0 | o1) << 25;
+    }
     case 0x30: return ip->ctrl[1];
     case 0x34: interp_results(ip, is1, res, sm); return sm[0];
     case 0x38: interp_results(ip, is1, res, sm); return sm[1];
@@ -529,7 +536,7 @@ static u32 interp_read(Interp *ip, int is1, u32 off) {
   return 0;
 }
 
-static void interp_write(Interp *ip, u32 off, u32 v) {
+static void interp_write(Interp *ip, int is1, u32 off, u32 v) {
   switch (off) {
     case 0x00: ip->accum[0] = v; break;
     case 0x04: ip->accum[1] = v; break;
@@ -537,13 +544,14 @@ static void interp_write(Interp *ip, u32 off, u32 v) {
     case 0x0c: ip->base[1] = v; break;
     case 0x10: ip->base[2] = v; break;
     case 0x14: case 0x18: case 0x1c: case 0x20: case 0x24: case 0x28: break;
-    case 0x2c: ip->ctrl[0] = v; break;
-    case 0x30: ip->ctrl[1] = v; break;
+    case 0x2c: ip->ctrl[0] = v & (is1 ? 0x5fffff : 0x3fffff); break;
+    case 0x30: ip->ctrl[1] = v & 0x1fffff; break;
     case 0x34: ip->accum[0] += v; break;
     case 0x38: ip->accum[1] += v; break;
     case 0x3c: {
-      u32 lo = v & 0xffff, hi = v >> 16;
-      if ((ip->ctrl[0] >> 15) & 1) lo = (u32)(i32)(i16)lo;
+      // Each half has its lane's sign; blending, lane 1's (2.3.1.8).
+      u32 lo = v & 0xffff, hi = v >> 16, blend = !is1 && ((ip->ctrl[0] >> 21) & 1);
+      if ((ip->ctrl[blend] >> 15) & 1) lo = (u32)(i32)(i16)lo;
       if ((ip->ctrl[1] >> 15) & 1) hi = (u32)(i32)(i16)hi;
       ip->base[0] = lo;
       ip->base[1] = hi;
@@ -575,7 +583,7 @@ static void div_compute(Core *c, int is_signed) {
       c->div_rem = n % d;
     }
   }
-  c->div_csr = 3;
+  c->div_csr = 2;  // DIRTY
 }
 
 static u32 sio_read(Core *c, u32 a) {
@@ -622,7 +630,7 @@ static u32 sio_read(Core *c, u32 a) {
     case 0x064: case 0x06c: return c->div_divisor;
     case 0x070: c->div_csr &= ~2u; return c->div_quot;
     case 0x074: return c->div_rem;
-    case 0x078: return c->div_csr;
+    case 0x078: return c->div_csr | 1;  // READY
   }
   return 0;
 }
@@ -636,7 +644,7 @@ static void sio_write(Core *c, u32 a, u32 v) {
     return;
   }
   if (off >= 0x80 && off < 0x100) {
-    interp_write(&c->interp[(off - 0x80) >> 6], (off - 0x80) & 0x3f, v);
+    interp_write(&c->interp[(off - 0x80) >> 6], (off - 0x80) >> 6, (off - 0x80) & 0x3f, v);
     return;
   }
   // A word an SPI port sent before this still saw the pins as they were.
@@ -657,8 +665,8 @@ static void sio_write(Core *c, u32 a, u32 v) {
     case 0x064: c->div_divisor = v; div_compute(c, 0); break;
     case 0x068: c->div_dividend = v; div_compute(c, 1); break;
     case 0x06c: c->div_divisor = v; div_compute(c, 1); break;
-    case 0x070: c->div_quot = v; c->div_csr = 3; break;
-    case 0x074: c->div_rem = v; c->div_csr = 3; break;
+    case 0x070: c->div_quot = v; c->div_csr = 2; break;
+    case 0x074: c->div_rem = v; c->div_csr = 2; break;
   }
   if (gpio_out != was_out || gpio_oe != was_oe) pins_refresh();
 }
@@ -853,7 +861,7 @@ static u32 ppb_read(Core *c, u32 a) {
     case 0xed08: return c->vtor;
     case 0xed0c: return 0xfa050000u;
     case 0xed10: return c->scr;
-    case 0xed14: return 0x204;
+    case 0xed14: return 0x208;  // STKALIGN, UNALIGN_TRP
     case 0xed1c: return c->shpr2;
     case 0xed20: return c->shpr3;
     case 0xed90: return 0x800;
@@ -904,7 +912,6 @@ static NOINLINE void decode(u32 pc, Dec *d) {
   u32 h = rd16(pc);
   cur = saved;
   if (pc - 0x20000000u < SRAM_SIZE) code_page[(pc - 0x20000000u) >> CODE_SHIFT] = 1;
-  else if (pc - 0x21000000u < SRAM_SIZE) code_page[(pc - 0x21000000u) >> CODE_SHIFT] = 1;
   d->a = d->b = d->c = 0;
   d->imm = 0;
   u32 top5 = h >> 11;
@@ -1056,6 +1063,7 @@ static NOINLINE void branch_interwork(Core *c, u32 target) {
   c->pc = target & ~1u;
 }
 
+static Dec dnow;  // for code whose decoding isn't kept: run from the banks one after the other (0x21000000)
 static Dec *dec_ptr(u32 pc) {
   u32 off = pc - 0x10000000u;
   if (off < 0x04000000u) {
@@ -1065,9 +1073,11 @@ static Dec *dec_ptr(u32 pc) {
   }
   off = pc - 0x20000000u;
   if (off < SRAM_SIZE) return &dsram[off >> 1];
-  off = pc - 0x21000000u;
-  if (off < SRAM_SIZE) return &dsram[off >> 1];
   if (pc < ROM_SIZE) return &drom[pc >> 1];
+  if (pc - 0x21000000u < 0x40000) {
+    dnow.op = OP_NONE;
+    return &dnow;
+  }
   off = pc - 0x15000000u;
   if (off < XIPRAM_SIZE) return &dxip[off >> 1];
   return 0;
@@ -1579,7 +1589,7 @@ EXPORT(rp_test_step) void rp_test_step(void) {
   memset(code_page, 0, sizeof code_page);
   run_core(c, c->cycles + 1);
 }
-EXPORT(rp_test_interp_write) void rp_test_interp_write(int i, u32 off, u32 v) { interp_write(&cores[0].interp[i & 1], off, v); }
+EXPORT(rp_test_interp_write) void rp_test_interp_write(int i, u32 off, u32 v) { interp_write(&cores[0].interp[i & 1], i & 1, off, v); }
 EXPORT(rp_test_interp_read) u32 rp_test_interp_read(int i, u32 off) { return interp_read(&cores[0].interp[i & 1], i & 1, off); }
 
 EXPORT(rp_first_bad) u32 rp_first_bad(int what) {
@@ -1704,7 +1714,8 @@ EXPORT(rp_jit_req_buf) u32 *rp_jit_req_buf(void) { return jit_req; }
 EXPORT(rp_jit_req_clear) void rp_jit_req_clear(void) { jit_req_n = 0; }
 // decode without touching the cache; returns a pointer to {op,a,b,c,imm}
 EXPORT(rp_jit_decode) Dec *rp_jit_decode(u32 pc) {
-  if (!dec_ptr(pc)) return 0;
+  Dec *d = dec_ptr(pc);
+  if (!d || d == &dnow) return 0;
   decode(pc, &scratch_dec);
   return &scratch_dec;
 }

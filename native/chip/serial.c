@@ -693,6 +693,7 @@ static void spi_reset(int i) {
   memset(s, 0, sizeof *s);
   s->cs = 1;
   s->s_cs = 1;
+  s->ris = 8;  // the transmit FIFO is half empty or more
   spi_next(i, ~0ull);
   pins_refresh();
 }

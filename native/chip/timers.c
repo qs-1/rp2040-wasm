@@ -7,8 +7,14 @@ static u32 timer_latched_hi, timer_pending_hi;
 // What the count is ahead of the chip's own time, in microseconds: writing the count (TIMELW) sets it, so the
 // chip's time, which the host reads, goes on as it was.
 static u64 timer_skew;
+static u32 timer_paused, timer_dbgpause;
+static u64 timer_held;  // where the count stands while it's paused
 
-static u64 timer_now_us(void) { return cycles_to_us(access_cycles()) + timer_skew; }
+static u64 timer_now_us(void) { return timer_paused ? timer_held : cycles_to_us(access_cycles()) + timer_skew; }
+static void timer_set(u64 t) {
+  timer_held = t;
+  timer_skew = t - cycles_to_us(access_cycles());
+}
 // The cycle at which the count reaches `tus` (or the time base's, if it has by then). The skew may be "negative",
 // so the difference is taken round 2^64.
 static u64 timer_at(u64 tus) {
@@ -17,6 +23,9 @@ static u64 timer_at(u64 tus) {
 }
 
 static void timer_reset(void) {
+  timer_set(0);
+  timer_paused = 0;
+  timer_dbgpause = 7;
   memset(timer_alarm, 0, sizeof timer_alarm);
   timer_armed = timer_intr = timer_inte = timer_intf = 0;
   timer_latched_hi = timer_pending_hi = 0;
@@ -28,7 +37,7 @@ static u32 timer_irq(void) { return (timer_intr & timer_inte) | timer_intf; }
 // When the soonest armed alarm goes off (it matches the low 32 bits of the count).
 static void timer_schedule(void) {
   u64 best = ~0ull;
-  if (timer_armed) {
+  if (timer_armed && !timer_paused) {
     u64 us = timer_now_us();
     u32 lo = (u32)us;
     for (int i = 0; i < 4; i++) {
@@ -68,6 +77,8 @@ static u32 timer_read(u32 r) {
     case 0x20: return timer_armed;
     case 0x24: return (u32)(t >> 32);
     case 0x28: return (u32)t;
+    case 0x2c: return timer_dbgpause;
+    case 0x30: return timer_paused;
     case 0x34: return timer_intr;
     case 0x38: return timer_inte;
     case 0x3c: return timer_intf;
@@ -81,7 +92,7 @@ static void timer_write(u32 r, u32 v) {
     case 0x00: timer_pending_hi = v; break;
     case 0x04:
       // TIMELW after TIMEHW: the count takes the new value.
-      timer_skew = (((u64)timer_pending_hi << 32) | v) - cycles_to_us(access_cycles());
+      timer_set(((u64)timer_pending_hi << 32) | v);
       break;
     case 0x10: case 0x14: case 0x18: case 0x1c: {
       int i = (int)(r - 0x10) >> 2;
@@ -90,6 +101,11 @@ static void timer_write(u32 r, u32 v) {
       break;
     }
     case 0x20: timer_armed &= ~wr_v; break;
+    case 0x2c: timer_dbgpause = v & 6; break;
+    case 0x30:
+      timer_set(timer_now_us());
+      timer_paused = v & 1;
+      break;
     case 0x34: timer_intr &= ~wr_v; break;
     case 0x38: timer_inte = v & 0xf; break;
     case 0x3c: timer_intf = v & 0xf; break;

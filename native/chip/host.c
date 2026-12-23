@@ -26,11 +26,20 @@ static void peri_reset(int bit) {
       pins_refresh();
       inputs_refresh();
       break;
-    case 6: memset(qspi_ctrl, 0, sizeof qspi_ctrl); break;
+    case 1:  // BUSCTRL: PERFSEL0 to 3
+      memset(&apb[0x30000 >> 2], 0, 0x28);
+      for (u32 r = 0x0c; r <= 0x24; r += 8) apb[(0x30000 + r) >> 2] = 0x1f;
+      break;
+    case 6:
+      for (int i = 0; i < 6; i++) qspi_ctrl[i] = 0x1f;
+      break;
     case 8:
       pads_reset();
       pins_refresh();
       inputs_refresh();
+      break;
+    case 9:  // PADS_QSPI: VOLTAGE_SELECT, SCLK, SD0 to 3, SS
+      for (u32 r = 0; r < 7; r++) apb[(0x20000 >> 2) + r] = !r ? 0 : r == 1 ? 0x56 : r == 6 ? 0x5a : 0x52;
       break;
     case 10: pio_reset_block(0); break;
     case 11: pio_reset_block(1); break;
@@ -47,6 +56,11 @@ static void peri_reset(int bit) {
     case 15: rtc_reset(); break;
     case 16: spi_reset(0); break;
     case 17: spi_reset(1); break;
+    case 18:  // SYSCFG: PROC_CONFIG and DBGFORCE
+      memset(&apb[0x04000 >> 2], 0, 0x1c);
+      apb[0x04008 >> 2] = 0x10000000;
+      apb[0x04014 >> 2] = 0x66;
+      break;
     case 21: timer_reset(); break;
     case 22: uart_reset(0); break;
     case 23: uart_reset(1); break;
@@ -75,6 +89,8 @@ static void reset_request(int kind) {
 
 static void chip_reset(int power_on) {
   Core *saved = cur;
+  // The regulator, the brown-out detector and what the last chip-level reset was (HAD_POR) outlast other resets.
+  u32 vreg = power_on ? 0xb1 : apb[0x64000 >> 2], bod = power_on ? 0x91 : apb[0x64004 >> 2], had = power_on ? 0x100 : apb[0x64008 >> 2];
   cur = 0;
   when = now;
   memcpy(rom, BOOTROM, ROM_SIZE);
@@ -91,6 +107,11 @@ static void chip_reset(int power_on) {
   memset(code_page, 0, sizeof code_page);
   memset(dxip, 0, sizeof dxip);
   memset(apb, 0, sizeof apb);
+  apb[0x64000 >> 2] = vreg;
+  apb[0x64004 >> 2] = bod;
+  apb[0x64008 >> 2] = had;
+  apb[0x60000 >> 2] = 0xaa0;  // ROSC CTRL and PHASE
+  apb[0x60014 >> 2] = 8;
   memset(ahb_misc, 0, sizeof ahb_misc);
   for (int e = 0; e < EV_N; e++) ev_at[e] = ~0ull;
   ev_first = ~0ull;
@@ -100,10 +121,9 @@ static void chip_reset(int power_on) {
   gpio_out = gpio_oe = 0;
   resets_reset = 0x01ffffff;
   psm_frce_off = 0;
-  wd_ctrl = 0;
+  wd_ctrl = 7u << 24;
   wd_tick = 0x200;
   clocks_reset();
-  memset(qspi_ctrl, 0, sizeof qspi_ctrl);
   ssi_reset();
   fl_end();
   xip_ctrl = 3;
@@ -302,7 +322,7 @@ static u64 read_stable_until(u32 a, u64 t) {
   switch (base) {
     case 0x40054000u:
       // TIMERAWH, TIMERAWL; TIMEHR/TIMELR latch, so they're left alone.
-      if (r == 0x24 || r == 0x28) {
+      if ((r == 0x24 || r == 0x28) && !timer_paused) {
         u64 us = cycles_to_us(t);
         return r == 0x28 ? us_to_cycles(us + 1) : timer_at(((us + timer_skew) | 0xffffffffull) + 1);
       }
