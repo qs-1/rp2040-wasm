@@ -129,8 +129,8 @@ The tests are:
 
 - `tests/thumb.test.ts`: every 16-bit instruction, and the 32-bit ones, against a second description of them written
   from Arm's manual: registers, flags, memory, faults and cycles.
-- `tests/exceptions.test.ts`, `tests/datasheet.test.ts`: interrupts and faults, and the peripherals, against Arm's
-  manual and the RP2040 datasheet.
+- `tests/exceptions.test.ts`, `tests/datasheet.test.ts`, `tests/pwm.test.ts`: interrupts and faults, and the
+  peripherals, against Arm's manual and the RP2040 datasheet.
 - `tests/exact.test.ts`: what the core skips or puts off to go faster changes nothing a program could see.
 - `tests/firmware.test.ts`, `tests/devices.test.ts`, `tests/api.test.ts`: MicroPython, the devices, and the
   JavaScript around the core.
