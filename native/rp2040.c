@@ -1,7 +1,9 @@
 // RP2040 emulator core, compiled to WebAssembly.
 //
-// Both Cortex-M0+ cores run the real boot ROM and then the program in flash. Each
-// instruction takes one cycle; the peripherals (chip/*.c) are timed in clk_sys
+// Both Cortex-M0+ cores run the real boot ROM and then the program in flash. An
+// instruction takes the cycles the datasheet gives it (op_cycles); waiting for the
+// flash, or for a RAM bank something else is using, isn't modelled. The
+// peripherals (chip/*.c) are timed in clk_sys
 // cycles on one scheduler, and every change to what the pins drive is noted with
 // its moment, so the circuit around the chip sees each edge when it happens. The
 // host runs the chip a stretch at a time and it stops early where a pin the
@@ -95,6 +97,17 @@ enum {
   OP_MOVS_R, // LSL #0 alias: MOVS rd, rm
   OP_JIT,    // compiled block: imm = function table index, a = address top byte it was compiled for
 };
+
+// Cycles each takes (datasheet 2.4.3.3), where that's not 1. A conditional branch takes one more if it's taken, those
+// with a list one more for each of it (Dec.c; three for a POP's pc), and a load or store one less at the single-cycle
+// port (SIO).
+static const u8 op_cycles[256] = {
+  [OP_NONE ... OP_ADD_HI] = 1, [OP_CMP_HI ... OP_MOV_HI] = 1, [OP_BX] = 2, [OP_BLX] = 2,
+  [OP_LDR_LIT ... OP_LDR_SP] = 2, [OP_ADR ... OP_NOP] = 1, [OP_WFE] = 2, [OP_WFI] = 2, [OP_SEV] = 1,
+  [OP_STM ... OP_UDF] = 1, [OP_B] = 2, [OP_BL] = 3, [OP_MSR] = 3, [OP_MRS] = 3, [OP_BARRIER] = 3,
+  [OP_MOVS_R] = 1, [OP_JIT] = 1,
+};
+#define EXCEPTION_CYCLES 15  // to a handler's first instruction
 
 // ---------------------------------------------------------------- cores
 
@@ -886,6 +899,7 @@ static NOINLINE void exc_enter(Core *c, int n, u32 ret_pc) {
     c->pendnmi = 0;
   }
   c->r[14] = exc_ret;
+  c->cycles += EXCEPTION_CYCLES;
   go(c, to);
   c->event = 1;
   c->check = 1;
@@ -1111,8 +1125,16 @@ static NOINLINE void decode(u32 pc, Dec *d) {
         static const u8 ex[4] = {OP_SXTH, OP_SXTB, OP_UXTH, OP_UXTB};
         d->op = ex[(h >> 6) & 3]; d->a = h & 7; d->b = (h >> 3) & 7; return;
       }
-      if ((h & 0xfe00) == 0xb400) { d->op = OP_PUSH; d->imm = (h & 0xff) | ((h & 0x100) ? 1u << 14 : 0); return; }
-      if ((h & 0xfe00) == 0xbc00) { d->op = OP_POP; d->imm = (h & 0xff) | ((h & 0x100) ? 1u << 15 : 0); return; }
+      if ((h & 0xfe00) == 0xb400) {
+        d->op = OP_PUSH; d->imm = (h & 0xff) | ((h & 0x100) ? 1u << 14 : 0);
+        d->c = (u8)__builtin_popcount(d->imm);
+        return;
+      }
+      if ((h & 0xfe00) == 0xbc00) {
+        d->op = OP_POP; d->imm = (h & 0xff) | ((h & 0x100) ? 1u << 15 : 0);
+        d->c = (u8)(__builtin_popcount(d->imm) + ((h & 0x100) ? 2 : 0));
+        return;
+      }
       if ((h & 0xffef) == 0xb662) { d->op = (h & 0x10) ? OP_CPSID : OP_CPSIE; return; }
       if ((h & 0xffc0) == 0xba00) { d->op = OP_REV; d->a = h & 7; d->b = (h >> 3) & 7; return; }
       if ((h & 0xffc0) == 0xba40) { d->op = OP_REV16; d->a = h & 7; d->b = (h >> 3) & 7; return; }
@@ -1124,8 +1146,8 @@ static NOINLINE void decode(u32 pc, Dec *d) {
         return;
       }
       d->op = OP_UDF; d->imm = 0x1000 | h; return;
-    case 0x18: d->op = OP_STM; d->a = (h >> 8) & 7; d->imm = h & 0xff; return;
-    case 0x19: d->op = OP_LDM; d->a = (h >> 8) & 7; d->imm = h & 0xff; return;
+    case 0x18: d->op = OP_STM; d->a = (h >> 8) & 7; d->imm = h & 0xff; d->c = (u8)__builtin_popcount(d->imm); return;
+    case 0x19: d->op = OP_LDM; d->a = (h >> 8) & 7; d->imm = h & 0xff; d->c = (u8)__builtin_popcount(d->imm); return;
     case 0x1a:
     case 0x1b: {
       u32 cond = (h >> 8) & 15;
@@ -1242,12 +1264,13 @@ typedef void (*jitfn)(Core *);
 #define SLOWREAD(e) ({ c->cycles = CYC, c->pc = PC, c->nz = NZ, c->cf = CF, c->vf = VF; u32 w_ = e; idle_look(c, a_, w_); LIM = c->limit; CYC += c->skip; c->skip = 0; w_; })
 // An access that goes nowhere, or isn't aligned, faults: the instruction does nothing to the registers (data_fault).
 #define FAULTS if (bus_error) goto data_fault
-#define RD32(x) ({ u32 a_ = (x), v_; if (WITHIN(a_ - 0x20000000u, 2, SRAM_SIZE)) v_ = ld32(sram + (a_ - 0x20000000u)); else if (WITHIN(a_ - 0x10000000u, 2, FLASH_SIZE)) v_ = ld32(flash + (a_ - 0x10000000u)); else { v_ = SLOWREAD(slow_read32(a_)); FAULTS; } v_; })
-#define RD16(x) ({ u32 a_ = (x), v_; if (WITHIN(a_ - 0x20000000u, 1, SRAM_SIZE)) v_ = ld16(sram + (a_ - 0x20000000u)); else if (WITHIN(a_ - 0x10000000u, 1, FLASH_SIZE)) v_ = ld16(flash + (a_ - 0x10000000u)); else { v_ = SLOWREAD(slow_read16(a_)); FAULTS; } v_; })
-#define RD8(x) ({ u32 a_ = (x), v_; if (a_ - 0x20000000u < SRAM_SIZE) v_ = sram[a_ - 0x20000000u]; else if (a_ - 0x10000000u < FLASH_SIZE) v_ = flash[a_ - 0x10000000u]; else { v_ = SLOWREAD(slow_read8(a_)); FAULTS; } v_; })
-#define WR32(x, v) do { u32 a_ = (x), o_ = a_ - 0x20000000u; c->stores++; if (WITHIN(o_, 2, SRAM_SIZE)) { st32(sram + o_, (v)); inval_sram(o_); } else { SLOWCALL(0); slow_write32(a_, (v)); LIM = c->limit; FAULTS; } } while (0)
-#define WR16(x, v) do { u32 a_ = (x), o_ = a_ - 0x20000000u; c->stores++; if (WITHIN(o_, 1, SRAM_SIZE)) { st16(sram + o_, (u16)(v)); inval_sram(o_); } else { SLOWCALL(0); slow_write16(a_, (v)); LIM = c->limit; FAULTS; } } while (0)
-#define WR8(x, v) do { u32 a_ = (x), o_ = a_ - 0x20000000u; c->stores++; if (o_ < SRAM_SIZE) { sram[o_] = (u8)(v); inval_sram(o_ & ~1u); } else { SLOWCALL(0); slow_write8(a_, (v)); LIM = c->limit; FAULTS; } } while (0)
+#define SINGLE_CYCLE(a) ((a) >> 28 == 0xd)
+#define RD32(x) ({ u32 a_ = (x), v_; if (WITHIN(a_ - 0x20000000u, 2, SRAM_SIZE)) v_ = ld32(sram + (a_ - 0x20000000u)); else if (WITHIN(a_ - 0x10000000u, 2, FLASH_SIZE)) v_ = ld32(flash + (a_ - 0x10000000u)); else { CYC -= SINGLE_CYCLE(a_); v_ = SLOWREAD(slow_read32(a_)); FAULTS; } v_; })
+#define RD16(x) ({ u32 a_ = (x), v_; if (WITHIN(a_ - 0x20000000u, 1, SRAM_SIZE)) v_ = ld16(sram + (a_ - 0x20000000u)); else if (WITHIN(a_ - 0x10000000u, 1, FLASH_SIZE)) v_ = ld16(flash + (a_ - 0x10000000u)); else { CYC -= SINGLE_CYCLE(a_); v_ = SLOWREAD(slow_read16(a_)); FAULTS; } v_; })
+#define RD8(x) ({ u32 a_ = (x), v_; if (a_ - 0x20000000u < SRAM_SIZE) v_ = sram[a_ - 0x20000000u]; else if (a_ - 0x10000000u < FLASH_SIZE) v_ = flash[a_ - 0x10000000u]; else { CYC -= SINGLE_CYCLE(a_); v_ = SLOWREAD(slow_read8(a_)); FAULTS; } v_; })
+#define WR32(x, v) do { u32 a_ = (x), o_ = a_ - 0x20000000u; c->stores++; if (WITHIN(o_, 2, SRAM_SIZE)) { st32(sram + o_, (v)); inval_sram(o_); } else { CYC -= SINGLE_CYCLE(a_); SLOWCALL(0); slow_write32(a_, (v)); LIM = c->limit; FAULTS; } } while (0)
+#define WR16(x, v) do { u32 a_ = (x), o_ = a_ - 0x20000000u; c->stores++; if (WITHIN(o_, 1, SRAM_SIZE)) { st16(sram + o_, (u16)(v)); inval_sram(o_); } else { CYC -= SINGLE_CYCLE(a_); SLOWCALL(0); slow_write16(a_, (v)); LIM = c->limit; FAULTS; } } while (0)
+#define WR8(x, v) do { u32 a_ = (x), o_ = a_ - 0x20000000u; c->stores++; if (o_ < SRAM_SIZE) { sram[o_] = (u8)(v); inval_sram(o_ & ~1u); } else { CYC -= SINGLE_CYCLE(a_); SLOWCALL(0); slow_write8(a_, (v)); LIM = c->limit; FAULTS; } } while (0)
 
 INLINE int cond_pass_l(u32 nz, u32 cf, u32 v, u32 cond) {
   u32 n = nz >> 31, z = nz == 0;
@@ -1363,7 +1386,7 @@ static void run_core(Core *c, u64 limit) {
 #endif
     u32 a = d->a, b = d->b;
     u32 npc = pc + 2;
-    CYC++;
+    CYC += op_cycles[d->op];
     switch (d->op) {
       case OP_MOVS_R: { u32 v = r[b]; r[a] = v; NZ = v; break; }
       case OP_LSL_I: { u32 v = r[b]; u32 s = d->imm; CF = (v >> (32 - s)) & 1; v <<= s; r[a] = v; NZ = v; break; }
@@ -1434,7 +1457,7 @@ static void run_core(Core *c, u64 limit) {
         u32 x = a == 15 ? pc + 4 : r[a];
         u32 y = b == 15 ? pc + 4 : r[b];
         u32 v = x + y;
-        if (a == 15) { npc = v & ~1u; if (a == 15) HEAT(npc); }
+        if (a == 15) { npc = v & ~1u; CYC++; HEAT(npc); }
         else if (a == 13) r[13] = v & ~3u;
         else r[a] = v;
         break;
@@ -1447,7 +1470,7 @@ static void run_core(Core *c, u64 limit) {
       }
       case OP_MOV_HI: {
         u32 v = b == 15 ? pc + 4 : r[b];
-        if (a == 15) npc = v & ~1u; if (a == 15) HEAT(npc);
+        if (a == 15) { npc = v & ~1u; CYC++; HEAT(npc); }
         else if (a == 13) r[13] = v & ~3u;
         else r[a] = v;
         break;
@@ -1491,6 +1514,7 @@ static void run_core(Core *c, u64 limit) {
       case OP_UXTH: r[a] = r[b] & 0xffff; break;
       case OP_UXTB: r[a] = r[b] & 0xff; break;
       case OP_PUSH: {
+        CYC += d->c;
         u32 list = d->imm;
         u32 n = (u32)__builtin_popcount(list);
         u32 addr = r[13] - 4 * n;
@@ -1501,6 +1525,7 @@ static void run_core(Core *c, u64 limit) {
         break;
       }
       case OP_POP: {
+        CYC += d->c;
         u32 list = d->imm;
         u32 addr = r[13], in[9], n = 0;
         for (u32 l = list; l; l &= l - 1) { in[n++] = RD32(addr); addr += 4; }
@@ -1547,6 +1572,7 @@ static void run_core(Core *c, u64 limit) {
         continue;
       case OP_STM: {
         u32 list = d->imm, addr = r[a];
+        CYC += SINGLE_CYCLE(addr) ? 2 * d->c : d->c;  // (taken off again)
         for (int i = 0; i < 8; i++)
           if ((list >> i) & 1) { WR32(addr, r[i]); addr += 4; }
         r[a] = addr;
@@ -1554,6 +1580,7 @@ static void run_core(Core *c, u64 limit) {
       }
       case OP_LDM: {
         u32 list = d->imm, addr = r[a], in[8], n = 0;
+        CYC += SINGLE_CYCLE(addr) ? 2 * d->c : d->c;
         for (u32 l = list; l; l &= l - 1) { in[n++] = RD32(addr); addr += 4; }
         n = 0;
         for (int i = 0; i < 8; i++)
@@ -1562,7 +1589,7 @@ static void run_core(Core *c, u64 limit) {
         break;
       }
       case OP_BCOND:
-        if (cond_pass_l(NZ, CF, VF, a)) npc = d->imm;
+        if (cond_pass_l(NZ, CF, VF, a)) npc = d->imm, CYC++;
         HEAT(npc); break;
       case OP_B: npc = d->imm; HEAT(npc); break;
       case OP_BL:
@@ -1876,7 +1903,13 @@ static NOINLINE void jit_faults(void) {
   hard_fault(cur, cur->pc, why);
   cur->faulted = 1;
 }
-EXPORT(rp_jit_rd32) u32 rp_jit_rd32(u32 a) {
+// A load or store at the single-cycle port, by itself, takes a cycle less than the block counts.
+static void jit_single(u32 a) {
+  if (!SINGLE_CYCLE(a)) return;
+  cur->cycles--;
+  cur->skip--;
+}
+static u32 jit_rd32(u32 a) {
   u32 v;
   if (cur->faulted) return 0;
   if (!spi_sr_now(a, &v)) v = rd32(a);
@@ -1884,28 +1917,35 @@ EXPORT(rp_jit_rd32) u32 rp_jit_rd32(u32 a) {
   else idle_look(cur, a, v);
   return v;
 }
+EXPORT(rp_jit_rd32) u32 rp_jit_rd32(u32 a) { jit_single(a); return jit_rd32(a); }
+EXPORT(rp_jit_rdm) u32 rp_jit_rdm(u32 a) { return jit_rd32(a); }  // one of several
 EXPORT(rp_jit_rd16) u32 rp_jit_rd16(u32 a) {
+  jit_single(a);
   u32 v = slow_read16(a);
   if (bus_error) jit_faults();
   else idle_look(cur, a, v);
   return v;
 }
 EXPORT(rp_jit_rd8) u32 rp_jit_rd8(u32 a) {
+  jit_single(a);
   u32 v = slow_read8(a);
   if (bus_error) jit_faults();
   else idle_look(cur, a, v);
   return v;
 }
-EXPORT(rp_jit_wr32) void rp_jit_wr32(u32 a, u32 v) {
+EXPORT(rp_jit_wrm) void rp_jit_wrm(u32 a, u32 v) {
   if (cur->faulted) return;
   wr32(a, v);
   if (bus_error) jit_faults();
 }
+EXPORT(rp_jit_wr32) void rp_jit_wr32(u32 a, u32 v) { jit_single(a); rp_jit_wrm(a, v); }
 EXPORT(rp_jit_wr16) void rp_jit_wr16(u32 a, u32 v) {
+  jit_single(a);
   wr16(a, v);
   if (bus_error) jit_faults();
 }
 EXPORT(rp_jit_wr8) void rp_jit_wr8(u32 a, u32 v) {
+  jit_single(a);
   wr8(a, v);
   if (bus_error) jit_faults();
 }
@@ -1915,6 +1955,7 @@ EXPORT(rp_jit_blx) void rp_jit_blx(Core *c, u32 t) { go(c, t); }
 EXPORT(rp_jit_sev) void rp_jit_sev(void) { took(); cores[0].event = 1; cores[1].event = 1; cross_wake(); }
 EXPORT(rp_code_inval_count) u32 rp_code_inval_count(void) { return code_inval_count; }
 EXPORT(rp_core_ptr) Core *rp_core_ptr(int i) { return &cores[i & 1]; }
+EXPORT(rp_jit_cycles) u32 rp_jit_cycles(u32 op) { return op_cycles[op & 255]; }
 EXPORT(rp_layout) u32 rp_layout(int k) {
   switch (k) {
     case 0: return (u32)__builtin_offsetof(Core, r);

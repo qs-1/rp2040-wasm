@@ -28,7 +28,7 @@ const value = () => {
   }
 };
 
-it('every instruction does to registers, flags and memory what the architecture manual says', () => {
+it('every instruction does to registers, flags and memory what the architecture manual says, in the datasheet’s cycles', () => {
   const chip = new Chip();
   const { x } = chip;
   chip.halt(1);
@@ -91,8 +91,9 @@ it('every instruction does to registers, flags and memory what the architecture 
       put(s.r[15] + 2, h2);
       const saved = Buffer.from(mine);
       let fault = false;
+      let cycles = 0;
       try {
-        execute(s, memory, h, h2);
+        cycles = execute(s, memory, h, h2);
       } catch (e) {
         if (e instanceof Skip) {
           saved.copy(mine);
@@ -115,7 +116,9 @@ it('every instruction does to registers, flags and memory what the architecture 
       const flags = (q: State) => ((q.n ? 8 : 0) | (q.z ? 4 : 0) | (q.c ? 2 : 0) | (q.v ? 1 : 0)) >>> 0;
       x.rp_dbg_set(0, REG.xPSR, (flags(before) << 28) >>> 0);
       x.rp_dbg_halt(0, 0);
+      const from = x.rp_test_cycles();
       chip.step();
+      const took = (x.rp_test_cycles() - from) >>> 0;
       compared++;
       if (fault) faulted++;
       const bad: string[] = [];
@@ -124,6 +127,7 @@ it('every instruction does to registers, flags and memory what the architecture 
       const psr = chip.reg(REG.xPSR);
       if (psr >>> 28 !== flags(s)) bad.push(`flags ${(psr >>> 28).toString(2)}, not ${flags(s).toString(2)}`);
       if ((psr & 0x3f) !== (fault ? 3 : 0)) bad.push(`exception ${psr & 0x3f}`);
+      if (!fault && took !== cycles) bad.push(`${took} cycles, not ${cycles}`);
       if (!real.equals(mine)) {
         bad.push('memory');
         mine.copy(real);
@@ -134,4 +138,30 @@ it('every instruction does to registers, flags and memory what the architecture 
   expect(wrong.slice(0, 10)).toEqual([]);
   expect(compared - faulted).toBeGreaterThan(40_000 * PER_ENCODING);
   expect(faulted).toBeGreaterThan(10_000 * PER_ENCODING);
+});
+
+it('times the single-cycle port, a loop and an interrupt as the datasheet does', () => {
+  const chip = new Chip();
+  const { x } = chip;
+  chip.halt(1);
+  const cycles = (ops: number[], r: Record<number, number> = {}, steps = ops.length) => {
+    ops.forEach((h, i) => chip.write(CODE + 2 * i, h, 2));
+    for (const [i, v] of Object.entries(r)) chip.setReg(+i, v);
+    chip.setReg(15, CODE);
+    chip.setReg(13, DATA);
+    const from = x.rp_test_cycles();
+    for (let i = 0; i < steps; i++) chip.step();
+    return (x.rp_test_cycles() - from) >>> 0;
+  };
+  const SIO = 0xd0000000;
+  expect(cycles([0x6801], { 0: SIO })).toBe(1); // ldr r1, [r0]
+  expect(cycles([0x6101], { 0: SIO, 1: 0 })).toBe(1); // str r1, [r0, #16]
+  expect(cycles([0x6801], { 0: 0x40054028 })).toBe(2); // a peripheral
+  expect(cycles([0xe000 | 0x7fe], {}, 3)).toBe(6); // b .
+  expect(cycles([0x3801, 0xd2fd], { 0: 9 }, 20)).toBe(9 * 3 + 2); // subs r0, #1; bcs .-2: the SDK's delay loop
+  // an SVC: its own cycle, and 15 to the handler's first instruction
+  chip.write(VECTORS + 4 * 11, HANDLER + 1);
+  chip.write(HANDLER, 0xbf00, 2);
+  chip.write(0xe000ed08, VECTORS);
+  expect(cycles([0xdf00])).toBe(16);
 });

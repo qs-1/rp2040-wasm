@@ -121,8 +121,8 @@ const W = {
 };
 
 // imported functions (indices)
-const F = { rd32: 0, rd16: 1, rd8: 2, wr32: 3, wr16: 4, wr8: 5, inval: 6, bx: 7, sev: 8, slow: 9, blx: 10 };
-const N_IMPORTS = 11;
+const F = { rd32: 0, rd16: 1, rd8: 2, wr32: 3, wr16: 4, wr8: 5, inval: 6, bx: 7, sev: 8, slow: 9, blx: 10, rdm: 11, wrm: 12 };
+const N_IMPORTS = 13;
 // types
 const T_BLOCK = 0,
   T_RD = 1,
@@ -188,6 +188,8 @@ export function createJit(instance, opts = {}) {
       sev: x.rp_jit_sev,
       slow: x.rp_jit_slow,
       blx: x.rp_jit_blx,
+      rdm: x.rp_jit_rdm,
+      wrm: x.rp_jit_wrm,
     },
   };
   const failed = new Set();
@@ -283,6 +285,12 @@ export function createJit(instance, opts = {}) {
     O.OP_BARRIER,
   ]);
   const isWide = (op) => op === O.OP_BL || op === O.OP_BARRIER || op === O.OP_MSR || op === O.OP_MRS;
+  // The cycles it takes, but for one more where a conditional branch is taken and one less at the single-cycle port.
+  const costs = Array.from({ length: 256 }, (_, op) => x.rp_jit_cycles(op));
+  const costOf = (d) => {
+    if (d.op === O.OP_PUSH || d.op === O.OP_POP || d.op === O.OP_STM || d.op === O.OP_LDM) return costs[d.op] + d.c;
+    return costs[d.op] + ((d.op === O.OP_MOV_HI || d.op === O.OP_ADD_HI) && d.a === 15 ? 1 : 0);
+  };
   // does this instruction end the block (control flow)?
   const ends = (d) => {
     switch (d.op) {
@@ -661,6 +669,20 @@ export function createJit(instance, opts = {}) {
       return { rd, wr, flagsRead, flagsWr };
     };
 
+    // Cycles from the start of the block to the end of instruction `idx`, if every branch goes on to what follows it.
+    const goesOnTaken = (d) => d.op === O.OP_BCOND && d.follow === d.imm && d.imm !== d.pc + 2;
+    const sums = [0];
+    for (const d of list) sums.push(sums[sums.length - 1] + costOf(d) + (goesOnTaken(d) ? 1 : 0));
+    const upTo = (idx) => sums[idx + 1];
+    // One more if there's a 1 on the stack: a branch taken.
+    const oneMore = (emit) => {
+      get(L.CYC);
+      emit();
+      op(W.ext_u);
+      op(W.add64);
+      set(L.CYC);
+    };
+
     const last = list[list.length - 1];
     const lastLen = isWide(last.op) ? 4 : 2;
     const isTrace = list.some((d) => d.follow !== undefined || d.skips);
@@ -736,13 +758,13 @@ export function createJit(instance, opts = {}) {
       mem(W.st, OFF.pc);
       get(L.c);
       get(L.CYC);
-      c64(idx + 1);
+      c64(upTo(idx));
       op(W.add64);
       mem(W.st64, OFF.cycles);
       writeBack();
       tellStores();
     };
-    // after a read from the peripherals: on by the cycles a loop that waits skipped
+    // after a call into the peripherals: on by the cycles a loop that waits skipped, or back by one (rp_jit_rd32)
     const skipped = () => {
       get(L.CYC);
       get(L.c);
@@ -773,7 +795,7 @@ export function createJit(instance, opts = {}) {
       get(L.c);
       mem(W.ld64, OFF.limit);
       get(L.CYC);
-      c64(idx + 1);
+      c64(upTo(idx));
       op(W.add64);
       op(W.le_u64);
       get(L.c);
@@ -893,6 +915,7 @@ export function createJit(instance, opts = {}) {
       get(L.A);
       get(L.V);
       call(size === 4 ? F.wr32 : size === 2 ? F.wr16 : F.wr8);
+      skipped();
       op(W.end);
     };
     // x + y + carry with flags; operands already pushed by emitX / emitY
@@ -1103,7 +1126,7 @@ export function createJit(instance, opts = {}) {
         c32(4 * k);
         op(W.add);
         get(R(rr));
-        call(F.wr32);
+        call(F.wrm);
       });
       op(W.end);
     };
@@ -1132,7 +1155,7 @@ export function createJit(instance, opts = {}) {
         get(L.A);
         c32(4 * k);
         op(W.add);
-        call(F.rd32);
+        call(F.rdm);
         set(l);
         skipped();
       });
@@ -1154,6 +1177,7 @@ export function createJit(instance, opts = {}) {
         }
         cond(d.a);
         set(L.P);
+        oneMore(() => get(L.P));
         over(idx, () => {
           c32(pc32(d.imm));
           c32(pc32(d.pc + 2));
@@ -1164,7 +1188,7 @@ export function createJit(instance, opts = {}) {
         op(W.if, VOID);
         // skipped: they take no time
         get(L.CYC);
-        c64(-d.skips);
+        c64(upTo(idx) - upTo(idx + d.skips));
         op(W.add64);
         set(L.CYC);
         op(W.else);
@@ -1192,12 +1216,13 @@ export function createJit(instance, opts = {}) {
     });
     // Back to the core after instruction `idx`, to go on at the pc `emitPc` gives; or if there's none, where BX would
     // with P.
-    function leave(idx, emitPc, note) {
+    // `more` cycles than that, if it's a branch that goes the other way.
+    function leave(idx, emitPc, note, more = 0) {
       writeBack();
       tellStores();
       get(L.c);
       get(L.CYC);
-      c64(idx + 1);
+      c64(upTo(idx) + more);
       op(W.add64);
       mem(W.st64, OFF.cycles);
       if (emitPc) {
@@ -1246,9 +1271,9 @@ export function createJit(instance, opts = {}) {
           cond(how.cc);
           if (onTaken) op(W.eqz);
           op(W.if, VOID);
-          leave(idx, () => c32(pc32(onTaken ? how.fall : how.taken)), by);
+          leave(idx, () => c32(pc32(onTaken ? how.fall : how.taken)), by, onTaken ? -1 : 1);
           op(W.end);
-        }
+        } else oneMore(() => cond(how.cc));
       } else if (how.kind === 'interwork') {
         get(L.P);
         c32(d.follow | 1);
@@ -1265,7 +1290,7 @@ export function createJit(instance, opts = {}) {
     // out if the turn is over after instruction `idx`
     function over(idx, emitPc) {
       get(L.CYC);
-      c64(idx + 1);
+      c64(upTo(idx));
       op(W.add64);
       get(L.LIM);
       op(W.lt_u64);
@@ -1848,7 +1873,7 @@ export function createJit(instance, opts = {}) {
     tellStores();
     // cycles for the whole block
     get(L.CYC);
-    c64(n);
+    c64(upTo(n - 1));
     op(W.add64);
     set(L.CYC);
     if (!exit) exit = { kind: 'const', pc: end };
@@ -1866,6 +1891,7 @@ export function createJit(instance, opts = {}) {
       };
       if (exit.kind === 'cond') {
         const onTaken = exit.taken === start;
+        oneMore(() => cond(exit.cc));
         cond(exit.cc);
         if (!onTaken) op(W.eqz);
         op(W.if, VOID);
@@ -1894,6 +1920,7 @@ export function createJit(instance, opts = {}) {
       op(W.end); // loop
       if (exit.kind !== 'interwork') exit = { kind: 'p' };
     }
+    if (exit.kind === 'cond') oneMore(() => cond(exit.cc));
     // epilogue: registers, flags, cycles back to the core
     writeBack();
     get(L.c);
@@ -1968,6 +1995,8 @@ export function createJit(instance, opts = {}) {
       ['sev', T_VOID],
       ['slow', T_BLOCK],
       ['blx', T_WR],
+      ['rdm', T_RD],
+      ['wrm', T_WR],
     ];
     for (const [name, t] of fimp) {
       str(imp, 'e');
