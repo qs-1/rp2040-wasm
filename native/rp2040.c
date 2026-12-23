@@ -201,7 +201,10 @@ static u32 spinlocks;
 
 INLINE u32 hz_eff(void) { return hz_override ? hz_override : clk_sys_hz; }
 
+// The core that changes the clock can be a cycle or two past `now`, in the middle of an instruction: the time counted
+// from starts there, and `now` may still be before it.
 static u64 cycles_to_us(u64 cyc) {
+  if (cyc <= time_base_cycles) return time_base_us;
   return time_base_us + (cyc - time_base_cycles) * 1000000ull / hz_eff();
 }
 static void rebase_time(u64 at) {

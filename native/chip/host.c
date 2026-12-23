@@ -261,7 +261,7 @@ EXPORT(rp_run) u32 rp_run(u32 cycles) {
     }
     now = slice_end;
     for (int i = 0; i < 2; i++) systick_upto(&cores[i], now);
-    if (now - time_base_cycles > 0x100000000ull) rebase_time(now);
+    if (now > time_base_cycles + 0x100000000ull) rebase_time(now);
   }
   // Everything due by now has happened, and PIO is caught up.
   cur = 0;

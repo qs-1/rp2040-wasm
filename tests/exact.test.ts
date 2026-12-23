@@ -349,3 +349,19 @@ it('PIO sees its own pins at every moment, whatever a core does to others meanwh
   expect(Math.abs(count - 1000)).toBeLessThan(2);
   expect(edges.every((t, i) => !i || t >= edges[i - 1])).toBe(true); // told in order
 });
+
+it('the time never jumps, a cycle at a time through a program setting up its clocks', async () => {
+  const chip = await RP2040.create({ rom, jit });
+  chip.loadUf2(uf2);
+  let [was, most, least] = [0, 0, 0];
+  for (let i = 0; i < 120_000; i++) {
+    chip.exports.rp_run(1);
+    const now = chip.timeUs;
+    most = Math.max(most, now - was);
+    least = Math.min(least, now - was);
+    was = now;
+  }
+  expect(chip.clockHz).toBeGreaterThan(100e6); // it got through that
+  expect(most).toBeLessThan(1);
+  expect(least).toBeGreaterThan(-1);
+});
