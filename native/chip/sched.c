@@ -928,8 +928,16 @@ static void update_irqs(void) {
   irq_common = l;
   io_irq_line[0] = io_irq_of(0);
   io_irq_line[1] = io_irq_of(1);
-  cores[0].check = 1;
-  cores[1].check = 1;
+  for (int i = 0; i < 2; i++) {
+    // A line that rises pends its interrupt, even while its handler runs; one that stays high is looked at again
+    // when that returns (irqs_in).
+    Core *c = &cores[i];
+    u32 was = c->lines;
+    c->lines = core_lines(c);
+    if (!(c->lines & ~was)) continue;
+    irqs_pend(c, c->lines & ~was);
+    c->check = 1;
+  }
   cross_wake();
 }
 

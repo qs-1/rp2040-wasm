@@ -463,6 +463,25 @@ describe('DMA: triggers, aborts and the sniffer', () => {
     expect(c.rd(CTRL) & (1 << 24)).toBe(0);
   });
 
+  it('a channel that reads from nowhere, or writes there, stops and says so (AHB_ERROR)', () => {
+    for (const [from, to, error] of [
+      [0x30000000, 0x20002000, 1 << 30],
+      [0x20001000, 0x30000000, 1 << 29],
+      [0x20001000, 0xd0000014, 1 << 29], // SIO is the cores' own
+    ]) {
+      const c = chip();
+      c.wr(READ, from);
+      c.wr(WRITE, to);
+      c.wr(COUNT, 8);
+      c.wr(CTRL, WORDS | ALWAYS | (1 << 21)); // IRQ_QUIET
+      c.run(100);
+      expect(c.rd(CTRL) >>> 24).toBe(((1 << 31) | error) >>> 24);
+      expect(c.rd(0x50000400) & 1).toBe(1); // INTR
+      c.wr(CTRL + 4, error); // AL1_CTRL: write 1 to clear, no trigger
+      expect(c.rd(CTRL) >>> 24).toBe(0);
+    }
+  });
+
   it('channels with nothing to move that trigger each other in a ring finish over and over, and take time over it', () => {
     const c = chip();
     c.wr(0x5000004c, WORDS | (0 << 11) | ALWAYS); // channel 1: TRANS_COUNT 0, chained to 0
@@ -755,6 +774,26 @@ describe('SIO, the memory map and the odds and ends', () => {
     expect(c.rd(0x21030004)).toBe(0x107);
     c.wr(0x2103fffc, 0x55);
     expect(c.rd(0x2003fffc)).toBe(0x55);
+  });
+
+  it("the flash's 2 MB come again and again, through all its aliases, up to 16 MB", () => {
+    const c = chip();
+    c.flash.set([1, 2, 3, 4], 0x100);
+    for (const a of [0x10000100, 0x10200100, 0x11000100, 0x13e00100]) expect(c.rd(a)).toBe(0x04030201);
+  });
+
+  it('the flash cache is RAM while it is off as a cache, and its registers have the aliases (2.6.3)', () => {
+    const c = chip();
+    const CTRL = 0x14000000;
+    c.wr(0x15000010, 5);
+    expect(c.rd(0x15000010)).toBe(0);
+    c.wr(CTRL | 0x3000, 1); // EN off
+    expect(c.rd(CTRL)).toBe(2);
+    c.wr(0x15000010, 5);
+    expect(c.rd(0x15000010)).toBe(5);
+    c.wr(CTRL | 0x2000, 8); // POWER_DOWN
+    expect(c.rd(CTRL)).toBe(10);
+    expect(c.rd(0x15000010)).toBe(0);
   });
 
   it('the timer stops while PAUSE is set, and goes on from there', () => {

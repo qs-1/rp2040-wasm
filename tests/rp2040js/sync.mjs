@@ -21,6 +21,10 @@ const specs = {
   'instructions.spec.ts': {
     from: 'src/instructions.spec.ts',
     skip: ['should execute a `udf 1` instruction', 'should execute a `udf.w #0` (T2 encoding) instruction'],
+    fails: {
+      // It's a HardFault: bit 0 of a vector says Thumb, and has to be set (ARMv6-M B1.5.6).
+      'should raise an SVCALL exception when `svc` instruction runs': 'the address in its vector table is even',
+    },
   },
   'sio.spec.ts': { from: 'src/sio.spec.ts', skip: [] },
   // Peripheral specs: some clk_sys cycles pass between the test's accesses, as on a real bus.
@@ -61,7 +65,7 @@ for (const [name, { from, skip, opts, fails = {} }] of Object.entries(specs)) {
   for (const [t, why] of Object.entries(fails)) {
     const i = s.indexOf(`it('${t}'`);
     if (i < 0) throw new Error(`no test ${t} in ${name}`);
-    s = s.slice(0, i) + `// differs: ${why} (see README)\n  it.fails` + s.slice(i + 2);
+    s = s.slice(0, i) + `// differs: ${why} (see sync.mjs)\n  it.fails` + s.slice(i + 2);
   }
   writeFileSync(new URL(`upstream/${name}`, here), `// copied from rp2040js (MIT) by sync.mjs; do not edit\n${s}`);
 }

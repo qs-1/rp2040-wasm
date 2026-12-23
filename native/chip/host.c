@@ -431,7 +431,7 @@ EXPORT(rp_reset) void rp_reset(void) {
   time_base_us = 0;
   timer_skew = 0;
   clk_sys_hz = 0;
-  bad_count = bad_addr = bad_pc = 0;
+  bad_count = bad_addr = bad_pc = fault.n = 0;
   total_instructions = 0;
   rec_n = 0;
   stop_flags = 0;
@@ -464,6 +464,10 @@ EXPORT(rp_resets) u32 rp_resets(void) { return reset_count; }
 EXPORT(rp_core_pc) u32 rp_core_pc(int i) { return cores[i & 1].pc; }
 EXPORT(rp_core_reg) u32 rp_core_reg(int i, int r) { return cores[i & 1].r[r & 15]; }
 EXPORT(rp_core_state) u32 rp_core_state(int i) { return (u32)cores[i & 1].state | (cores[i & 1].halt_reason << 8) | (cores[i & 1].ipsr << 24); }
+// What a core faulted for last (0 how often any has, 1 the core, 2 its pc, 3 the address, 4 why: FAULT_*).
+EXPORT(rp_fault) u32 rp_fault(int k) {
+  return k == 0 ? fault.n : k == 1 ? fault.core : k == 2 ? fault.pc : k == 3 ? fault.addr : fault.why;
+}
 EXPORT(rp_bad_count) u32 rp_bad_count(void) { return bad_count; }
 EXPORT(rp_bad_addr) u32 rp_bad_addr(void) { return bad_addr; }
 EXPORT(rp_bad_pc) u32 rp_bad_pc(void) { return bad_pc; }
@@ -573,7 +577,7 @@ EXPORT(rp_dbg_set) void rp_dbg_set(int i, int k, u32 v) {
   Core *c = &cores[i & 1];
   switch (k) {
     case 13: c->r[13] = v & ~3u; break;
-    case 15: c->pc = v & ~1u; break;
+    case 15: c->pc = v & ~1u; c->no_thumb = 0; break;
     case 16: set_flags_from_xpsr(c, v); c->ipsr = v & 0x3f; break;
     case 17: if (using_psp(c)) c->msp = v & ~3u; else c->r[13] = v & ~3u; break;
     case 18: if (using_psp(c)) c->r[13] = v & ~3u; else c->psp = v & ~3u; break;
@@ -611,6 +615,7 @@ EXPORT(rp_dbg_read) u32 rp_dbg_read(int i, u32 a, int size) {
   when = now;
   u32 v = size == 1 ? rd8(a) : size == 2 ? rd16(a & ~1u) : rd32(a & ~3u);
   cur = 0;
+  bus_error = 0;
   return v;
 }
 EXPORT(rp_dbg_write) void rp_dbg_write(int i, u32 a, u32 v, int size) {
@@ -620,4 +625,5 @@ EXPORT(rp_dbg_write) void rp_dbg_write(int i, u32 a, u32 v, int size) {
   else if (size == 2) wr16(a & ~1u, v);
   else wr32(a & ~3u, v);
   cur = 0;
+  bus_error = 0;
 }
