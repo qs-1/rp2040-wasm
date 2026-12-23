@@ -105,6 +105,7 @@ export class RP2040 {
    * `pins`, and can drive the pins in `drives`: set(gpio, null) releases a pin, so a device can drive open-drain
    * lines. It adds pull-ups on `pullUp`. On a wire, a low wins; a wire nothing drives follows its pulls, or keeps
    * its level. A change on a `stop` pin halts the chip at that moment, until onLevels has answered.
+   * If connecting it changes a level, onLevels is called before connect returns.
    */
   connect(device: {
     pins?: number;
