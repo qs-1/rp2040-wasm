@@ -163,7 +163,8 @@ static u32 rtc_year, rtc_month, rtc_day, rtc_dotw, rtc_hour, rtc_min, rtc_sec;
 static u32 rtc_match;  // the alarm matched at the last tick
 static u64 rtc_next;
 
-static int rtc_leap(u32 y) { return !(rtc_ctrl & (1u << 8)) && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0); }
+// It takes every fourth year for a leap year; software says when one isn't (FORCE_NOTLEAPYEAR).
+static int rtc_leap(u32 y) { return !(rtc_ctrl & (1u << 8)) && y % 4 == 0; }
 static u32 rtc_days(u32 y, u32 m) {
   static const u8 d[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
   return m == 2 && rtc_leap(y) ? 29 : (m >= 1 && m <= 12 ? d[m - 1] : 31);
@@ -253,8 +254,8 @@ static void rtc_write(u32 r, u32 v) {
       if ((v & 1) && !(rtc_ctrl & 1)) rtc_next = access_cycles() + sys_cycles((u64)rtc_clkdiv + 1, clk_hz[CK_RTC]);
       rtc_ctrl = v & 0x101;
       break;
-    case 0x10: rtc_irq0 = v & 0x37fff1f; break;
-    case 0x14: rtc_irq1 = v; break;
+    case 0x10: rtc_irq0 = v & 0x17ffff1f; break;
+    case 0x14: rtc_irq1 = v & 0xf71f3f3f; break;
     case 0x24: rtc_inte = v & 1; break;
     case 0x28: rtc_intf = v & 1; break;
   }

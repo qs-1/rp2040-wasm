@@ -398,3 +398,52 @@ describe('ADC', () => {
     expect((c.rd(0x4004c008) >> 16) & 15).toBe(4); // it's full
   });
 });
+
+describe('RTC', () => {
+  const RTC = 0x4005c000;
+  /** Running on a tick of 1 Hz, from this date and time. */
+  const clock = (c: Chip, [year, month, day]: number[], [hour, min, sec]: number[]) => {
+    c.wr(0x40008030, 2); // clk_ref, which clk_sys follows: xosc, 12 MHz
+    c.wr(0x4000806c, 0x800 | (3 << 5)); // clk_rtc: xosc, divided by 256
+    c.wr(0x40008070, 256 << 8);
+    c.wr(RTC, 46875 - 1); // CLKDIV_M1
+    c.wr(RTC + 0x04, (year << 12) | (month << 8) | day);
+    c.wr(RTC + 0x08, (hour << 16) | (min << 8) | sec);
+    c.wr(RTC + 0x0c, 1 << 4); // LOAD
+    c.wr(RTC + 0x0c, 1);
+  };
+
+  it('an alarm set for a second comes then, and says it is active before (rtc_enable_alarm waits for that)', () => {
+    const c = chip();
+    clock(c, [2026, 1, 1], [0, 0, 0]);
+    c.wr(RTC + 0x14, (1 << 28) | 2); // IRQ_SETUP_1: SEC_ENA, at 2 s
+    c.wr(RTC + 0x24, 1); // INTE
+    c.wr(RTC + 0x10, 1 << 28); // IRQ_SETUP_0: MATCH_ENA
+    expect(c.rd(RTC + 0x10) >>> 28).toBe(3); // MATCH_ACTIVE too
+    c.run(12e6 * 1.5);
+    expect(c.rd(RTC + 0x2c)).toBe(0); // INTS
+    c.run(12e6);
+    expect(c.rd(RTC + 0x2c)).toBe(1);
+  });
+
+  it('an alarm can ask for the year and any month (IRQ_SETUP_0)', () => {
+    const c = chip();
+    const all = (1 << 28) | (1 << 26) | (1 << 25) | (1 << 24) | (0xfff << 12) | (15 << 8) | 31;
+    c.wr(RTC + 0x10, all);
+    expect(c.rd(RTC + 0x10) & ~(1 << 29)).toBe(all);
+  });
+
+  it('every fourth year is a leap year, unless FORCE_NOTLEAPYEAR says not (4.8.2)', () => {
+    const after = (year: number, force: number) => {
+      const c = chip();
+      clock(c, [year, 2, 28], [23, 59, 59]);
+      c.wr(RTC + 0x0c, 1 | (force << 8));
+      c.run(12e6 * 1.5);
+      const d = c.rd(RTC + 0x18);
+      return [d >>> 12, (d >>> 8) & 15, d & 31];
+    };
+    expect(after(2028, 0)).toEqual([2028, 2, 29]);
+    expect(after(2100, 0)).toEqual([2100, 2, 29]);
+    expect(after(2100, 1)).toEqual([2100, 3, 1]);
+  });
+});
