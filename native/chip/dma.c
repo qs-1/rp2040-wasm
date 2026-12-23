@@ -57,7 +57,7 @@ static int dma_dreq(u32 treq) {
       I2c *c = &i2c[(treq - 33) >> 1];
       return (c->dma_cr & 1) && c->rx_n > c->dma_rdlr;
     }
-    case 36: return (adc_fcs & 8) && adc_fn > 0;
+    case 36: return (adc_fcs & 8) && adc_fn >= adc_thresh();
     case 37: return xip_stream_ctr > 0;
     case 38: return (SSI_REG(0x4c) >> 1) & 1;
     case 39: ssi_fill(dma_t); return (SSI_REG(0x4c) & 1) && ssi_rx_n;

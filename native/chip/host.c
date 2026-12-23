@@ -486,9 +486,9 @@ EXPORT(rp_pin_oe) u32 rp_pin_oe(void) { return pin_oe; }
 EXPORT(rp_pin_in) u32 rp_pin_in(void) { return pin_in; }
 EXPORT(rp_pull_up) u32 rp_pull_up(void) { return pad_pu; }
 EXPORT(rp_pull_down) u32 rp_pull_down(void) { return pad_pd; }
-// Input `ch` (0-3: GP26-29) is at `v0` volts now, heading for `vinf` at `rate` per second.
+// Input `ch` (0-3: GP26-29, 4: the temperature sensor) is at `v0` volts now, heading for `vinf` at `rate` per second.
 EXPORT(rp_adc_input) void rp_adc_input(int ch, double v0, double vinf, double rate) {
-  if (ch < 0 || ch > 3) return;
+  if (ch < 0 || ch > 4) return;
   adc_v0[ch] = v0;
   adc_vinf[ch] = vinf;
   adc_rate[ch] = rate;

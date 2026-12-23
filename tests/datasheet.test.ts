@@ -529,12 +529,66 @@ describe('clocks', () => {
 });
 
 describe('ADC', () => {
-  it('START_MANY goes on converting', () => {
+  const [CS, FCS, FIFO, DIV] = [0x4004c000, 0x4004c008, 0x4004c00c, 0x4004c010];
+  const [EN, START_MANY, DREQ_EN] = [1, 8, 8];
+  const level = (c: Chip) => (c.rd(FCS) >> 16) & 15;
+  /** clk_adc and clk_sys both 12 MHz, from the crystal. */
+  const clocked = () => {
     const c = chip();
-    c.wr(0x4004c008, 1); // FCS: the FIFO
-    c.wr(0x4004c000, 1 | 8); // CS: EN, START_MANY
+    c.wr(0x40008030, 2);
+    c.wr(0x40008060, 0x800 | (3 << 5));
+    return c;
+  };
+
+  it('START_MANY goes on converting, into a FIFO of eight (4.9.2.4)', () => {
+    const c = chip();
+    c.wr(FCS, 1);
+    c.wr(CS, EN | START_MANY);
     c.run(100_000);
-    expect((c.rd(0x4004c008) >> 16) & 15).toBe(4); // it's full
+    expect(level(c)).toBe(8);
+    expect((c.rd(FCS) >> 9) & 7).toBe(0b101); // OVER, FULL
+  });
+
+  it('asks for DMA once there are THRESH samples', () => {
+    const c = clocked();
+    c.wr(FCS, 1 | DREQ_EN | (3 << 24));
+    c.wr(0x50000000, FIFO);
+    c.wr(0x50000004, 0x20002000);
+    c.wr(0x50000008, 100);
+    c.wr(0x5000000c, 1 | (1 << 2) | (36 << 15)); // DREQ_ADC
+    c.wr(CS, EN | START_MANY);
+    c.run(96 * 2 + 50);
+    expect(level(c)).toBe(2);
+    c.run(96);
+    expect(level(c)).toBe(2); // the third one let it take one
+  });
+
+  it('converts at the rate DIV gives, its fraction too, and not before the last one is done (4.9.2.2)', () => {
+    const samples = (int: number, frac: number) => {
+      const c = clocked();
+      c.wr(FCS, 1 | DREQ_EN | (1 << 24));
+      c.wr(0x50000000, FIFO);
+      c.wr(0x50000004, 0x20002000);
+      c.wr(0x50000008, 100_000);
+      c.wr(0x5000000c, 1 | (1 << 2) | (36 << 15));
+      c.wr(DIV, (int << 8) | frac);
+      c.wr(CS, EN | START_MANY);
+      c.run(1_000_000);
+      return 100_000 - c.rd(0x50000008);
+    };
+    expect(samples(0, 0)).toBe(Math.floor(1e6 / 96));
+    expect(samples(199, 128)).toBe(Math.floor(1e6 / 200.5));
+    expect(samples(49, 0)).toBe(Math.floor(1e6 / 100)); // every other request comes too soon
+  });
+
+  it('START_ONCE does not start a conversion over', () => {
+    const c = clocked();
+    c.wr(CS, EN);
+    c.wr(CS, EN | 4);
+    c.run(60);
+    c.wr(CS, EN | 4);
+    c.run(40);
+    expect((c.rd(CS) >> 8) & 1).toBe(1); // READY
   });
 });
 
